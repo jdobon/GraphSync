@@ -1,0 +1,829 @@
+﻿using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata;
+
+using System.Collections;
+using System.Collections.Concurrent;
+using System.Linq.Expressions;
+using System.Reflection;
+
+using GraphSync.Configuration;
+using GraphSync.Includes;
+using GraphSync.Internal;
+
+namespace GraphSync;
+
+public class GraphProcessor
+{
+    private readonly DbContext _context;
+    
+    // Cache for type properties to avoid repeated reflection
+    private static readonly ConcurrentDictionary<Type, PropertyInfo[]> _typePropertiesCache = new();
+
+    public GraphProcessor(DbContext context)
+    {
+        _context = context;
+    }
+
+    public async Task DeleteGraphAsync<T>(
+        T entity,
+        Func<EntityGraphConfig<T>, EntityGraphConfig<T>>? configure = null,
+        CancellationToken cancellationToken = default) where T : class
+    {
+        if (entity == null) return;
+
+        var config = resolveConfig(configure);
+        var entityType = _context.Model.FindEntityType(typeof(T));
+        var key = entityType?.FindPrimaryKey()
+            ?? throw new InvalidOperationException($"Cannot determine key for type {typeof(T).Name}");
+
+        object? target = _context.Entry(entity).State != EntityState.Detached
+            ? entity
+            : null;
+
+        if (target == null)
+        {
+            var identity = getEntityIdentity(entity, key, out var hasDefaultKey);
+            if (identity == null || hasDefaultKey)
+                throw new InvalidOperationException($"Cannot delete {typeof(T).Name} without a complete, non-default primary key.");
+
+            var includeTree = IncludeHelper.BuildIncludeTree(typeof(T), config);
+            var query = IncludeHelper.ApplyIncludes(_context.Set<T>().AsQueryable(), includeTree);
+            target = await query.FirstOrDefaultAsync(
+                buildKeyPredicate<T>(key, key.Properties.Select(p => getPropertyValue(entity, p)).ToArray()),
+                cancellationToken);
+        }
+
+        if (target != null)
+            processDeleteEntity(target, config, new HashSet<object>(ReferenceEqualityComparer.Instance));
+    }
+
+    private void processDeleteEntity(object entity, IEntityGraphConfig? config, HashSet<object> visited)
+    {
+        if (!visited.Add(entity)) return;
+
+        if (config != null)
+        {
+            foreach (var prop in getCachedProperties(entity.GetType()))
+            {
+                var navType = config.GetNavigationType(prop);
+                if (navType is not (EntityNavigationType.Owned or EntityNavigationType.OwnedList)) continue;
+
+                var value = prop.GetValue(entity);
+                if (value == null) continue;
+
+                var nestedConfig = config.GetNestedConfig(prop);
+                if (navType == EntityNavigationType.Owned)
+                {
+                    processDeleteEntity(value, nestedConfig, visited);
+                }
+                else
+                {
+                    foreach (var item in (IEnumerable)value)
+                        if (item != null)
+                            processDeleteEntity(item, nestedConfig, visited);
+                }
+            }
+        }
+
+        var entityType = findEntityType(entity.GetType());
+        if (entityType?.FindPrimaryKey() != null && !entityType.IsMappedToJson())
+            _context.Entry(entity).State = EntityState.Deleted;
+    }
+
+    public async Task<T> SyncGraphAsync<T>(
+        T source,
+        Func<EntityGraphConfig<T>, EntityGraphConfig<T>>? configure = null,
+        CancellationToken cancellationToken = default) where T : class
+    {
+        ArgumentNullException.ThrowIfNull(source);
+
+        var config = resolveConfig(configure);
+        normalize(source, config);
+        new ForeignKeyFixer(_context).RepairForeignKeys(source);
+        validateOwnedLists(source, config, new HashSet<object>(ReferenceEqualityComparer.Instance));
+
+        var includeTree = IncludeHelper.BuildIncludeTree(typeof(T), config);
+        var query = IncludeHelper.ApplyIncludes(_context.Set<T>().AsQueryable(), includeTree);
+
+        var entityType = _context.Model.FindEntityType(typeof(T));
+        var key = entityType?.FindPrimaryKey()
+            ?? throw new InvalidOperationException($"Cannot determine key for type {typeof(T).Name}");
+        var identity = getEntityIdentity(source, key, out var hasDefaultKey);
+
+        var target = identity == null || hasDefaultKey
+            ? null
+            : await query.FirstOrDefaultAsync(
+                buildKeyPredicate<T>(key, key.Properties.Select(p => getPropertyValue(source, p)).ToArray()),
+                cancellationToken);
+
+        normalize(source, config);
+
+        if (config != null)
+            attachAssociatedEntities(source, config);
+
+        if (target == null)
+        {
+            _context.Add(source);
+            return source;
+        }
+
+        if (config != null)
+        {
+            await processEntity(source, target, config, cancellationToken);
+            return target;
+        }
+
+        var keyProps = key.Properties.Select(p => p.Name).ToHashSet();
+        foreach (var prop in getCachedProperties(typeof(T)))
+        {
+            if (!prop.CanWrite || keyProps.Contains(prop.Name))
+                continue;
+
+            prop.SetValue(target, prop.GetValue(source));
+        }
+
+        return target;
+    }
+
+    private IEntityGraphConfig? resolveConfig<T>(Func<EntityGraphConfig<T>, EntityGraphConfig<T>>? configure)
+    {
+        return configure != null
+            ? configure(new EntityGraphConfig<T>()).CreateSnapshot()
+            : GraphConfig.Get(typeof(T));
+    }
+
+    private Expression<Func<T, bool>> buildKeyPredicate<T>(IKey key, object?[] keyValues)
+    {
+        var param = Expression.Parameter(typeof(T), "x");
+        Expression? predicate = null;
+
+        for (int i = 0; i < key.Properties.Count; i++)
+        {
+            var prop = key.Properties[i];
+            var member = Expression.Property(param, prop.Name);
+            var constant = Expression.Constant(keyValues[i], member.Type);
+            var equals = Expression.Equal(member, constant);
+            predicate = predicate == null ? equals : Expression.AndAlso(predicate, equals);
+        }
+
+        return Expression.Lambda<Func<T, bool>>(predicate!, param);
+    }
+
+
+    private void validateOwnedLists(object entity, IEntityGraphConfig? config, HashSet<object> visited)
+    {
+        if (config == null || !visited.Add(entity)) return;
+
+        foreach (var prop in getCachedProperties(entity.GetType()))
+        {
+            var navigationType = config.GetNavigationType(prop);
+            if (navigationType == EntityNavigationType.None) continue;
+
+            var value = prop.GetValue(entity);
+            if (value == null) continue;
+
+            var nestedConfig = config.GetNestedConfig(prop);
+            if (navigationType == EntityNavigationType.Owned)
+            {
+                validateOwnedLists(value, nestedConfig, visited);
+            }
+            else if (navigationType == EntityNavigationType.OwnedList)
+            {
+                var itemType = getUnderlyingType(prop.PropertyType);
+                var key = findEntityType(itemType)?.FindPrimaryKey();
+                var identities = new HashSet<EntityIdentity>();
+                foreach (var item in (IEnumerable)value)
+                {
+                    if (item == null)
+                        throw new InvalidOperationException($"Owned list '{entity.GetType().Name}.{prop.Name}' cannot contain null items.");
+
+                    if (key != null)
+                    {
+                        var identity = getEntityIdentity(item, key, out var hasDefaultKey);
+                        if (identity != null && !hasDefaultKey && !identities.Add(identity))
+                        {
+                            throw new InvalidOperationException(
+                                $"Owned list '{entity.GetType().Name}.{prop.Name}' contains duplicate primary key '{identity}'.");
+                        }
+                    }
+
+                    validateOwnedLists(item, nestedConfig, visited);
+                }
+            }
+        }
+    }
+
+    private async Task processEntity(
+        object source,
+        object target,
+        IEntityGraphConfig config,
+        CancellationToken cancellationToken)
+    {
+        if (source == null || target == null) return;
+
+        var type = source.GetType();
+
+        var entityType = findEntityType(type);
+        var keyProps = entityType?.FindPrimaryKey()?.Properties.Select(p => p.Name).ToHashSet() ?? new();
+        var ownedForeignKeyProps = entityType?.GetNavigations()
+            .Where(navigation => navigation.IsOnDependent && navigation.PropertyInfo != null &&
+                config.GetNavigationType(navigation.PropertyInfo) is EntityNavigationType.Owned or EntityNavigationType.OwnedList)
+            .SelectMany(navigation => navigation.ForeignKey.Properties)
+            .Select(property => property.Name)
+            .ToHashSet() ?? new();
+        var props = getCachedProperties(type);
+
+        // Actualiza propiedades escalares
+        foreach (var prop in props)
+        {
+            if (!prop.CanWrite || (prop.PropertyType.IsClass && prop.PropertyType != typeof(string)))
+                continue;
+
+            if (keyProps.Contains(prop.Name) || ownedForeignKeyProps.Contains(prop.Name))
+                continue;
+
+            var sourceVal = prop.GetValue(source);
+            var targetVal = prop.GetValue(target);
+
+            if (!Equals(sourceVal, targetVal))
+                prop.SetValue(target, sourceVal);
+        }
+
+        // Procesa propiedades de navegación
+        foreach (var prop in props)
+        {
+            var navType = config.GetNavigationType(prop);
+            if (navType == EntityNavigationType.None) continue;
+
+            var sourceVal = prop.GetValue(source);
+            var targetVal = prop.GetValue(target);
+            var nestedConfig = config.GetNestedConfig(prop);
+
+            switch (navType)
+            {
+                case EntityNavigationType.Owned:
+                    if (sourceVal == null)
+                    {
+                        var referencedOwned = await findOwnedPrincipalByForeignKey(source, prop, cancellationToken);
+                        if (referencedOwned != null)
+                        {
+                            prop.SetValue(target, referencedOwned);
+                            if (targetVal != null && !ReferenceEquals(targetVal, referencedOwned))
+                                removeOwnedEntity(targetVal, nestedConfig);
+                        }
+                        else
+                        {
+                            prop.SetValue(target, null);
+                            if (targetVal != null)
+                                removeOwnedEntity(targetVal, nestedConfig);
+                        }
+                    }
+                    else if (targetVal == null)
+                    {
+                        var previousOwned = await findOwnedPrincipalByForeignKey(target, prop, cancellationToken);
+                        attachAssociatedEntities(sourceVal, nestedConfig!);
+                        _context.Add(sourceVal);
+                        prop.SetValue(target, sourceVal);
+                        if (previousOwned != null && !ReferenceEquals(previousOwned, sourceVal))
+                            removeOwnedEntity(previousOwned, nestedConfig);
+                    }
+                    else
+                    {
+                        var ownedType = findEntityType(sourceVal.GetType());
+                        var ownedKey = ownedType?.FindPrimaryKey();
+                        var sourceHasDefaultKey = false;
+                        var sourceIdentity = ownedKey == null
+                            ? null
+                            : getEntityIdentity(sourceVal, ownedKey, out sourceHasDefaultKey);
+                        var sourceIsNew = ownedKey != null && sourceIdentity != null && sourceHasDefaultKey;
+                        var targetIdentity = ownedKey == null
+                            ? null
+                            : getEntityIdentity(targetVal, ownedKey, out _);
+
+                        if (sourceIsNew)
+                        {
+                            attachAssociatedEntities(sourceVal, nestedConfig!);
+                            _context.Add(sourceVal);
+                            prop.SetValue(target, sourceVal);
+                            removeOwnedEntity(targetVal, nestedConfig);
+                        }
+                        else if (sourceIdentity != null && targetIdentity != null && !sourceIdentity.Equals(targetIdentity))
+                        {
+                            throw new InvalidOperationException(
+                                $"Owned reference '{type.Name}.{prop.Name}' cannot change identity from '{targetIdentity}' to '{sourceIdentity}'.");
+                        }
+                        else
+                        {
+                            await processEntity(sourceVal, targetVal, nestedConfig!, cancellationToken);
+                        }
+                    }
+                    break;
+
+                case EntityNavigationType.OwnedList:
+                    await syncOwnedList(target, prop, sourceVal, targetVal, nestedConfig!, cancellationToken);
+                    break;
+
+                case EntityNavigationType.Associated:
+                case EntityNavigationType.AssociatedList:
+                    break;
+            }
+        }
+    }
+
+    private async Task<object?> findOwnedPrincipalByForeignKey(
+        object owner,
+        PropertyInfo navigationProperty,
+        CancellationToken cancellationToken)
+    {
+        var ownerType = findEntityType(owner.GetType());
+        var navigation = ownerType?.FindNavigation(navigationProperty.Name);
+        if (navigation == null || !navigation.IsOnDependent)
+            return null;
+
+        var ownerEntry = _context.Entry(owner);
+        var principalKeyValues = navigation.ForeignKey.Properties
+            .Select(property => ownerEntry.Property(property.Name).CurrentValue)
+            .ToArray();
+        var hasDefaultKey = principalKeyValues
+            .Select((value, index) => isDefaultKeyValue(value, navigation.ForeignKey.PrincipalKey.Properties[index].ClrType))
+            .Any(isDefault => isDefault);
+        if (hasDefaultKey)
+            return null;
+
+        return await _context.FindAsync(navigation.TargetEntityType.ClrType, principalKeyValues, cancellationToken);
+    }
+
+    private static bool isDefaultKeyValue(object? value, Type type)
+    {
+        if (value == null) return true;
+
+        var valueType = Nullable.GetUnderlyingType(type) ?? type;
+        return valueType.IsValueType && Equals(value, Activator.CreateInstance(valueType));
+    }
+
+    private void removeOwnedEntity(object entity, IEntityGraphConfig? config)
+    {
+        if (config != null)
+        {
+            foreach (var prop in getCachedProperties(entity.GetType()))
+            {
+                var navigationType = config.GetNavigationType(prop);
+                var value = prop.GetValue(entity);
+                if (value == null) continue;
+
+                var nestedConfig = config.GetNestedConfig(prop);
+                if (navigationType == EntityNavigationType.Owned)
+                {
+                    removeOwnedEntity(value, nestedConfig);
+                }
+                else if (navigationType == EntityNavigationType.OwnedList)
+                {
+                    foreach (var item in (IEnumerable)value)
+                        if (item != null)
+                            removeOwnedEntity(item, nestedConfig);
+                }
+            }
+        }
+
+        var entityType = findEntityType(entity.GetType());
+        if (entityType?.FindPrimaryKey() != null && !entityType.IsMappedToJson())
+            _context.Entry(entity).State = EntityState.Deleted;
+    }
+
+    private void attachAssociatedEntities(object entity, IEntityGraphConfig config)
+    {
+        if (entity == null) return;
+
+        var type = entity.GetType();
+
+        var props = getCachedProperties(type);
+        foreach (var prop in props)
+        {
+            var navType = config.GetNavigationType(prop);
+            if (navType == EntityNavigationType.None) continue;
+
+            var val = prop.GetValue(entity);
+            if (val == null) continue;
+
+            switch (navType)
+            {
+                case EntityNavigationType.Associated:
+                    var associated = attachIfNotTracked(val);
+                    if (!ReferenceEquals(associated, val))
+                    {
+                        if (!prop.CanWrite)
+                            throw new InvalidOperationException(
+                                $"Associated reference '{type.Name}.{prop.Name}' cannot replace a disconnected instance.");
+                        prop.SetValue(entity, associated);
+                    }
+                    break;
+
+                case EntityNavigationType.AssociatedList:
+                    var associatedItems = ((IEnumerable)val).Cast<object>().ToList();
+                    var collection = val as IList;
+                    var changed = false;
+                    for (var index = 0; index < associatedItems.Count; index++)
+                    {
+                        var associatedItem = attachIfNotTracked(associatedItems[index]);
+                        if (ReferenceEquals(associatedItem, associatedItems[index])) continue;
+
+                        changed = true;
+                        if (collection != null)
+                            collection[index] = associatedItem;
+                        else
+                            associatedItems[index] = associatedItem;
+                    }
+
+                    if (changed && collection == null)
+                    {
+                        if (!prop.CanWrite || !prop.PropertyType.IsAssignableFrom(typeof(List<>).MakeGenericType(getUnderlyingType(prop.PropertyType))))
+                            throw new InvalidOperationException(
+                                $"Associated collection '{type.Name}.{prop.Name}' cannot replace disconnected instances.");
+
+                        var replacement = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(getUnderlyingType(prop.PropertyType)))!;
+                        foreach (var item in associatedItems)
+                            replacement.Add(item);
+                        prop.SetValue(entity, replacement);
+                    }
+                    break;
+
+                case EntityNavigationType.Owned:
+                    attachAssociatedEntities(val, config.GetNestedConfig(prop)!);
+                    break;
+
+                case EntityNavigationType.OwnedList:
+                    foreach (var item in (IEnumerable)val)
+                        attachAssociatedEntities(item, config.GetNestedConfig(prop)!);
+                    break;
+            }
+        }
+    }
+
+    private object attachIfNotTracked(object entity)
+    {
+        if (_context.Entry(entity).State != EntityState.Detached)
+            return entity;
+
+        var entityType = findEntityType(entity.GetType());
+        var key = entityType?.FindPrimaryKey();
+        if (key == null)
+            throw new InvalidOperationException($"Associated entity '{entity.GetType().Name}' has no primary key.");
+
+        var identity = getEntityIdentity(entity, key, out var hasDefaultKey);
+        if (identity == null || hasDefaultKey)
+            throw new InvalidOperationException(
+                $"Associated entity '{entity.GetType().Name}' must have a complete, non-default primary key.");
+
+        var tracked = _context.ChangeTracker.Entries()
+            .FirstOrDefault(entry => entry.Metadata.ClrType == entityType!.ClrType &&
+                identity.Equals(getEntityIdentity(entry.Entity, key, out var trackedHasDefaultKey)) &&
+                !trackedHasDefaultKey)?.Entity;
+        if (tracked != null)
+            return tracked;
+
+        _context.Attach(entity);
+        return entity;
+    }
+
+    private async Task syncOwnedList(
+        object targetOwner,
+        PropertyInfo prop,
+        object? sourceVal,
+        object? targetVal,
+        IEntityGraphConfig config,
+        CancellationToken cancellationToken)
+    {
+        if (sourceVal == null) return;
+
+        var sourceList = ((IEnumerable)sourceVal).Cast<object>().ToList();
+        var itemType = getUnderlyingType(prop.PropertyType);
+        var entityType = findEntityType(itemType);
+        var key = entityType?.FindPrimaryKey();
+        var targetList = targetVal != null && !ReferenceEquals(sourceVal, targetVal)
+            ? ((IEnumerable)targetVal).Cast<object>().ToList()
+            : new List<object>();
+        addTrackedOwnedItems(targetOwner, prop, entityType, targetList);
+
+        var newList = new List<object>(sourceList.Count);
+        if (key == null || key.Properties.Any(p => p.IsShadowProperty() || p.PropertyInfo == null || p.Name.StartsWith("__synthesized")))
+        {
+            foreach (var sourceItem in sourceList)
+            {
+                attachAssociatedEntities(sourceItem, config);
+                newList.Add(sourceItem);
+            }
+        }
+        else
+        {
+            var targetMap = new Dictionary<EntityIdentity, object>(targetList.Count);
+            foreach (var targetItem in targetList)
+            {
+                var identity = getEntityIdentity(targetItem, key, out var hasDefaultKey);
+                if (identity != null && !hasDefaultKey)
+                    targetMap.TryAdd(identity, targetItem);
+            }
+
+            var sourceIdentities = new HashSet<EntityIdentity>();
+            foreach (var sourceItem in sourceList)
+            {
+                var identity = getEntityIdentity(sourceItem, key, out var hasDefaultKey);
+                if (identity != null && !hasDefaultKey && !sourceIdentities.Add(identity))
+                {
+                    throw new InvalidOperationException(
+                        $"Owned list '{targetOwner.GetType().Name}.{prop.Name}' contains duplicate primary key '{identity}'.");
+                }
+
+                if (identity != null && !hasDefaultKey && targetMap.TryGetValue(identity, out var targetItem))
+                {
+                    var targetEntry = _context.Entry(targetItem);
+                    if (targetEntry.State == EntityState.Deleted)
+                        targetEntry.State = EntityState.Unchanged;
+
+                    await processEntity(sourceItem, targetItem, config, cancellationToken);
+                    newList.Add(targetItem);
+                    targetMap.Remove(identity);
+                }
+                else
+                {
+                    attachAssociatedEntities(sourceItem, config);
+                    newList.Add(sourceItem);
+                }
+            }
+
+            foreach (var item in targetMap.Values)
+                removeOwnedEntity(item, config);
+        }
+
+        var listType = typeof(List<>).MakeGenericType(itemType);
+        var typedList = (IList)Activator.CreateInstance(listType)!;
+        foreach (var item in newList)
+            typedList.Add(item);
+
+        object replacement;
+        if (prop.PropertyType.IsArray)
+        {
+            var array = Array.CreateInstance(itemType, newList.Count);
+            for (var index = 0; index < newList.Count; index++)
+                array.SetValue(newList[index], index);
+            replacement = array;
+        }
+        else if (prop.PropertyType.IsAssignableFrom(listType))
+        {
+            replacement = typedList;
+        }
+        else
+        {
+            throw new InvalidOperationException(
+                $"Owned collection '{targetOwner.GetType().Name}.{prop.Name}' must accept List<{itemType.Name}> or an array.");
+        }
+
+        if (prop.CanWrite)
+        {
+            prop.SetValue(targetOwner, replacement);
+        }
+        else if (prop.GetValue(targetOwner) is IList existingCollection && replacement is IList replacementCollection)
+        {
+            existingCollection.Clear();
+            foreach (var item in replacementCollection)
+                existingCollection.Add(item);
+        }
+        else
+        {
+            throw new InvalidOperationException(
+                $"Owned collection '{targetOwner.GetType().Name}.{prop.Name}' cannot be replaced.");
+        }
+    }
+
+    private void addTrackedOwnedItems(object targetOwner, PropertyInfo navigationProperty, IEntityType? itemEntityType, List<object> targetItems)
+    {
+        if (itemEntityType == null) return;
+
+        var ownerType = findEntityType(targetOwner.GetType());
+        var navigation = ownerType?.FindNavigation(navigationProperty.Name);
+        if (navigation == null || navigation.IsOnDependent) return;
+
+        var ownerEntry = _context.Entry(targetOwner);
+        var principalValues = navigation.ForeignKey.PrincipalKey.Properties
+            .Select(property => ownerEntry.Property(property.Name).CurrentValue)
+            .ToArray();
+
+        foreach (var entry in _context.ChangeTracker.Entries()
+                     .Where(entry => entry.Metadata.ClrType == itemEntityType.ClrType &&
+                         entry.State is EntityState.Unchanged or EntityState.Modified or EntityState.Deleted))
+        {
+            var belongsToOwner = navigation.ForeignKey.Properties
+                .Select((property, index) => Equals(entry.Property(property.Name).CurrentValue, principalValues[index]))
+                .All(matches => matches);
+
+            if (belongsToOwner && !targetItems.Contains(entry.Entity, ReferenceEqualityComparer.Instance))
+                targetItems.Add(entry.Entity);
+        }
+    }
+
+    private Type getUnderlyingType(Type type)
+    {
+        if (type.IsArray) return type.GetElementType()!;
+
+        var enumerableInterface = type.IsGenericType && type.GetGenericTypeDefinition() == typeof(IEnumerable<>)
+            ? type
+            : type.GetInterfaces()
+                .FirstOrDefault(i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IEnumerable<>));
+
+        return enumerableInterface?.GetGenericArguments().First() ?? type;
+    }
+
+    private PropertyInfo[] getCachedProperties(Type type)
+    {
+        return _typePropertiesCache.GetOrAdd(type, t => t.GetProperties(BindingFlags.Public | BindingFlags.Instance));
+    }
+
+    internal void normalize<TEntity>(TEntity root)
+        where TEntity : class
+    {
+        normalize(root, GraphConfig.Get(typeof(TEntity)));
+    }
+
+    private void normalize<TEntity>(TEntity root, IEntityGraphConfig? config)
+        where TEntity : class
+    {
+        var autoDetect = _context.ChangeTracker.AutoDetectChangesEnabled;
+        try
+        {
+            _context.ChangeTracker.AutoDetectChangesEnabled = false;
+
+            var visited = new Dictionary<EntityIdentity, object>();
+            var parents = new Stack<(object parent, PropertyInfo prop, object? container)>();
+            normalizeInternal(root, config, false, true, visited, parents);
+        }
+        finally
+        {
+            _context.ChangeTracker.AutoDetectChangesEnabled = autoDetect;
+        }
+    }
+
+    private void normalizeInternal(
+        object? entity,
+        IEntityGraphConfig? config,
+        bool resolveIdentity,
+        bool traverseChildren,
+        Dictionary<EntityIdentity, object> visited,
+        Stack<(object parent, PropertyInfo prop, object? container)> parents)
+    {
+        if (entity == null) return;
+
+        var type = entity.GetType();
+        var entityType = findEntityType(type);
+        var key = entityType?.FindPrimaryKey();
+        if (resolveIdentity && key != null)
+        {
+            var identity = getEntityIdentity(entity, key, out var hasDefaultKey);
+            if (identity != null && !hasDefaultKey)
+            {
+                if (visited.TryGetValue(identity, out var existing))
+                {
+                    replaceInParents(entity, existing, parents);
+                    return;
+                }
+
+                var tracked = _context.ChangeTracker.Entries()
+                    .Select(entry => entry.Entity)
+                    .FirstOrDefault(candidate =>
+                    {
+                        var candidateType = findEntityType(candidate.GetType());
+                        var candidateKey = candidateType?.FindPrimaryKey();
+                        return candidateType?.ClrType == entityType!.ClrType &&
+                            candidateKey != null &&
+                            identity.Equals(getEntityIdentity(candidate, candidateKey, out var candidateHasDefaultKey)) &&
+                            !candidateHasDefaultKey;
+                    });
+
+                if (tracked != null && !ReferenceEquals(tracked, entity))
+                {
+                    replaceInParents(entity, tracked, parents);
+                    entity = tracked;
+                }
+
+                visited[identity] = entity;
+            }
+        }
+
+        if (!traverseChildren || config == null) return;
+
+        foreach (var prop in getCachedProperties(entity.GetType()))
+        {
+            var navigationType = config.GetNavigationType(prop);
+            if (navigationType == EntityNavigationType.None) continue;
+
+            var nestedConfig = config.GetNestedConfig(prop);
+            var mergeNestedValues = navigationType is EntityNavigationType.Owned or EntityNavigationType.OwnedList;
+            var value = prop.GetValue(entity);
+
+            if (navigationType is EntityNavigationType.OwnedList or EntityNavigationType.AssociatedList)
+            {
+                if (value is not IEnumerable items) continue;
+
+                var container = items as IList ?? items.Cast<object>().ToList();
+                foreach (var item in container.Cast<object>().ToList())
+                {
+                    if (item == null) continue;
+                    parents.Push((entity, prop, container));
+                    normalizeInternal(item, nestedConfig, !mergeNestedValues, mergeNestedValues, visited, parents);
+                    parents.Pop();
+                }
+            }
+            else
+            {
+                parents.Push((entity, prop, null));
+                normalizeInternal(value, nestedConfig, !mergeNestedValues, mergeNestedValues, visited, parents);
+                parents.Pop();
+            }
+        }
+    }
+
+    private IEntityType? findEntityType(Type type)
+    {
+        return _context.Model.FindEntityType(type)
+            ?? _context.Model.GetEntityTypes().FirstOrDefault(entityType => entityType.ClrType.IsAssignableFrom(type));
+    }
+
+    private static object? getPropertyValue(object entity, IProperty property)
+    {
+        return property.PropertyInfo?.GetValue(entity)
+            ?? entity.GetType().GetProperty(property.Name)?.GetValue(entity);
+    }
+
+    private static EntityIdentity? getEntityIdentity(object entity, IKey key, out bool hasDefaultKey)
+    {
+        hasDefaultKey = false;
+        var values = new object?[key.Properties.Count];
+
+        for (var index = 0; index < key.Properties.Count; index++)
+        {
+            var property = key.Properties[index];
+            var propertyInfo = property.PropertyInfo ?? entity.GetType().GetProperty(property.Name);
+            if (property.IsShadowProperty() || propertyInfo == null)
+                return null;
+
+            values[index] = propertyInfo.GetValue(entity);
+            var valueType = Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType;
+            if (values[index] == null || valueType.IsValueType && Equals(values[index], Activator.CreateInstance(valueType)))
+                hasDefaultKey = true;
+        }
+
+        return new EntityIdentity(key.DeclaringEntityType.ClrType, values);
+    }
+
+    private sealed class EntityIdentity : IEquatable<EntityIdentity>
+    {
+        private readonly object?[] _values;
+
+        public EntityIdentity(Type entityType, object?[] values)
+        {
+            EntityType = entityType;
+            _values = values;
+        }
+
+        private Type EntityType { get; }
+
+        public bool Equals(EntityIdentity? other)
+        {
+            return other != null && EntityType == other.EntityType &&
+                StructuralComparisons.StructuralEqualityComparer.Equals(_values, other._values);
+        }
+
+        public override bool Equals(object? obj) => obj is EntityIdentity other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            return HashCode.Combine(EntityType, StructuralComparisons.StructuralEqualityComparer.GetHashCode(_values));
+        }
+
+        public override string ToString() => $"{EntityType.Name}({string.Join(", ", _values)})";
+    }
+
+    private void replaceInParents(object oldEntity, object newEntity, Stack<(object parent, PropertyInfo prop, object? container)> parents)
+    {
+        if (!parents.Any()) return;
+
+        var (parent, prop, container) = parents.Peek();
+
+        if (container is IList list)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (ReferenceEquals(list[i], oldEntity))
+                {
+                    list[i] = newEntity;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            if (prop.CanWrite && ReferenceEquals(prop.GetValue(parent), oldEntity))
+            {
+                prop.SetValue(parent, newEntity);
+            }
+        }
+    }
+}
