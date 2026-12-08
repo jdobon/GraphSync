@@ -44,8 +44,8 @@ Una configuración por llamada prevalece sobre el registro estático para esa op
 
 | Tipo | Comportamiento |
 |---|---|
-| `Owned` | Sincroniza una propiedad propia de referencia. Puede asignarse o eliminarse según el valor fuente. |
-| `OwnedList` | Reconciliar una colección propia por clave primaria. Detecta claves duplicadas y elementos nulos. |
+| `Owned` | Navegación propia de referencia. Su comportamiento depende de si la navegación fuente está informada y de si la FK permite resolver una entidad existente; véase [Referencias propias](#referencias-propias). |
+| `OwnedList` | Colección propia. Si los elementos tienen claves legibles desde propiedades CLR, se reconcilia por identidad; véase [Colecciones propias](#colecciones-propias). Detecta claves duplicadas y elementos nulos en la fuente. |
 | `Associated` | Adjunta una entidad asociada si EF no la tiene ya rastreada. No se elimina junto al grafo raíz. |
 | `AssociatedList` | Adjunta elementos asociados y los conserva independientes del grafo de eliminación. |
 
@@ -72,14 +72,22 @@ Las propiedades escalares escribibles distintas de la clave primaria se copian d
 
 ### Referencias propias
 
-- Si la navegación fuente es `null` pero la entidad dependiente tiene una clave foránea que identifica una entidad existente, se conserva o restablece esa relación. Esto evita eliminar la entidad persistida cuando el grafo desconectado solo incluye el FK.
-- Si la navegación fuente es `null` y no se encuentra una entidad principal por FK, se elimina la referencia propia anterior.
-- Si el destino no tiene valor, se agrega el objeto fuente y se adjuntan sus asociaciones anidadas.
-- Si ambos tienen valor, se sincroniza el objeto propio por entidad y navegación.
+Esta reconciliación se aplica cuando se encontró la entidad raíz existente que se va a actualizar:
+
+- Si la navegación fuente está informada, se sincroniza su contenido con la referencia propia del destino. Si ambas representan la misma identidad, se actualizan sus propiedades; si el destino no tiene referencia, se agrega la entidad fuente y se adjuntan sus asociaciones anidadas. Si las identidades de fuente y destino son distintas, se lanza `InvalidOperationException` en lugar de sustituir silenciosamente una referencia existente.
+- Si la navegación fuente es `null` y la FK identifica una entidad existente, se recupera esa entidad y se conserva o restablece la relación. No se sincroniza el contenido de esa entidad desde la navegación fuente, porque está ausente.
+- Si la navegación fuente es `null` y la FK está vacía o no identifica una entidad existente, se elimina la relación y el dependiente propio anterior se marca para eliminación.
+
+Por tanto, una FK poblada por sí sola no garantiza que la relación se conserve: debe poder resolverse a una entidad existente. La FK se usa para resolver la referencia únicamente cuando la navegación fuente está ausente.
 
 ### Colecciones propias
 
-Las colecciones se comparan con su clave primaria. Los elementos fuente existentes se actualizan en el destino; los nuevos se agregan; los eliminados se marcan para eliminación según la configuración.
+Esta reconciliación se aplica cuando se encontró la entidad raíz existente que se va a actualizar:
+
+- Si la colección fuente es `null`, no se procesa ni reemplaza la colección destino; los elementos existentes permanecen intactos.
+- Si la clave primaria de los elementos se puede leer desde propiedades CLR no sintetizadas, una colección fuente vacía elimina los elementos destino y una colección con valores actualiza los elementos con identidad coincidente, agrega los nuevos y marca para eliminación los omitidos.
+
+Si la clave es sombra, sintetizada o no tiene una propiedad CLR legible, el procesador usa una ruta distinta: para una colección fuente no nula reemplaza la colección destino por la lista fuente sin emparejar ni marcar explícitamente los elementos omitidos. En esta ruta no se garantiza que una lista vacía elimine todos los elementos persistidos ni que una lista con valores actualice/elimine por identidad; el resultado al guardar depende del seguimiento de EF Core y de la configuración de la relación. Una colección fuente `null` sigue siendo un no-op también en esta ruta.
 
 La validación rechaza:
 

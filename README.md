@@ -42,10 +42,14 @@ GraphConfig.For<Articulo>()
 
 Tipos disponibles:
 
-- `Owned`: navegación propia de referencia.
-- `OwnedList`: colección propia.
+- `Owned`: navegación propia de referencia. Al informar la navegación, se sincroniza su contenido con la entidad destino: se actualiza si ya existe con la misma identidad o se agrega si es nueva. Si la identidad informada no coincide con la del destino, la sincronización falla.
+- `OwnedList`: colección propia. En una actualización, `null` deja intacta la colección destino. Cuando la clave puede leerse desde una propiedad CLR no sintetizada, una lista vacía elimina sus elementos y una lista con valores reconcilia altas, modificaciones y bajas por identidad.
 - `Associated`: entidad asociada que debe adjuntarse, no eliminarse al reconciliar el grafo.
 - `AssociatedList`: colección asociada.
+
+En una actualización de una entidad raíz existente, si una navegación `Owned` es `null` pero su FK identifica una entidad existente, se conserva o restablece la relación recuperando esa entidad, sin sincronizar su contenido desde una navegación ausente. Si la FK está vacía o no identifica una entidad existente, se elimina la relación y el dependiente propio anterior se marca para eliminación.
+
+En `OwnedList`, cuando la clave del elemento es sombra, sintetizada o no se puede leer de una propiedad CLR, una lista fuente no nula reemplaza la colección destino sin reconciliar elementos por identidad. En ese caso no se garantiza que una lista vacía elimine todos los elementos persistidos ni que una lista con valores actualice o elimine los elementos esperados; el resultado final depende del seguimiento y del comportamiento de EF Core al guardar.
 
 También puede proporcionarse configuración por llamada:
 
