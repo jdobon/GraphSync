@@ -514,6 +514,57 @@ public sealed class GraphProcessorTests
     }
 
     [TestMethod]
+    public async Task SyncGraph_ReconcilesOwnedListAndRootUsingShadowKeys()
+    {
+        using var context = CreateContext();
+        var existing = new ShadowKeySyncEntity
+        {
+            Name = "Original",
+            Items = [
+                new ShadowKeySyncItem { Value = "to update" },
+                new ShadowKeySyncItem { Value = "to remove" }
+            ]
+        };
+        context.Entry(existing).Property("ShadowKey").CurrentValue = 1;
+        context.Entry(existing.Items.ToList()[0]).Property("ShadowItemKey").CurrentValue = 11;
+        context.Entry(existing.Items.ToList()[1]).Property("ShadowItemKey").CurrentValue = 12;
+        context.ShadowKeySyncEntities.Add(existing);
+        context.SaveChanges();
+
+        var source = new ShadowKeySyncEntity
+        {
+            Name = "Updated",
+            Items = [
+                new ShadowKeySyncItem { Value = "updated" },
+                new ShadowKeySyncItem { Value = "added" }
+            ]
+        };
+        context.Entry(source).Property("ShadowKey").CurrentValue = 1;
+        context.Entry(source.Items.ToList()[0]).Property("ShadowItemKey").CurrentValue = 11;
+        context.Entry(source.Items.ToList()[1]).Property("ShadowItemKey").CurrentValue = 13;
+        var configure = (EntityGraphConfig<ShadowKeySyncEntity> config) => config
+            .OwnedList(entity => entity.Items);
+
+        var result = await new GraphProcessor(context).SyncGraphAsync(source, configure);
+        context.ChangeTracker.DetectChanges();
+
+        Assert.AreSame(existing, result);
+        Assert.AreEqual("Updated", result.Name);
+        Assert.AreEqual(2, result.Items.Count);
+        Assert.AreEqual("updated", result.Items.Single(item =>
+            context.Entry(item).Property<int>("ShadowItemKey").CurrentValue == 11).Value);
+        var addedItem = result.Items.Single(item =>
+            context.Entry(item).Property<int>("ShadowItemKey").CurrentValue == 13);
+        Assert.AreEqual("added", addedItem.Value);
+        Assert.AreEqual(EntityState.Added, context.Entry(addedItem).State);
+        Assert.AreEqual(EntityState.Deleted, context.ChangeTracker.Entries<ShadowKeySyncItem>()
+            .Single(entry => entry.Property<int>("ShadowItemKey").CurrentValue == 12).State);
+
+        await context.SaveChangesAsync();
+        Assert.AreEqual(2, await context.ShadowKeySyncItems.CountAsync());
+    }
+
+    [TestMethod]
     public async Task DeleteGraph_DisconnectedKeyNotFound_DoesNothing()
     {
         using var context = CreateContext();
@@ -715,6 +766,8 @@ internal sealed class GraphProcessorTestDbContext(DbContextOptions<GraphProcesso
     public DbSet<TipoIdioma> TiposIdiomas => Set<TipoIdioma>();
     public DbSet<ScalarSyncEntity> ScalarSyncEntities => Set<ScalarSyncEntity>();
     public DbSet<ScalarSyncChild> ScalarSyncChildren => Set<ScalarSyncChild>();
+    public DbSet<ShadowKeySyncEntity> ShadowKeySyncEntities => Set<ShadowKeySyncEntity>();
+    public DbSet<ShadowKeySyncItem> ShadowKeySyncItems => Set<ShadowKeySyncItem>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -768,7 +821,31 @@ internal sealed class GraphProcessorTestDbContext(DbContextOptions<GraphProcesso
                 .HasForeignKey(child => child.ScalarSyncEntityId);
         });
         modelBuilder.Entity<ScalarSyncChild>().HasKey(child => child.ScalarSyncChildId);
+        modelBuilder.Entity<ShadowKeySyncEntity>(builder =>
+        {
+            builder.Property<int>("ShadowKey");
+            builder.HasKey("ShadowKey");
+            builder.HasMany(entity => entity.Items)
+                .WithOne()
+                .HasForeignKey("OwnerShadowKey");
+        });
+        modelBuilder.Entity<ShadowKeySyncItem>(builder =>
+        {
+            builder.Property<int>("ShadowItemKey");
+            builder.HasKey("ShadowItemKey");
+        });
     }
+}
+
+internal sealed class ShadowKeySyncEntity
+{
+    public string Name { get; set; } = string.Empty;
+    public ICollection<ShadowKeySyncItem> Items { get; set; } = new List<ShadowKeySyncItem>();
+}
+
+internal sealed class ShadowKeySyncItem
+{
+    public string Value { get; set; } = string.Empty;
 }
 
 internal sealed class ScalarSyncEntity

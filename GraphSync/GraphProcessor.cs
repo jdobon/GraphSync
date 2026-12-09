@@ -49,7 +49,7 @@ public class GraphProcessor
             var includeTree = IncludeHelper.BuildIncludeTree(typeof(T), config);
             var query = IncludeHelper.ApplyIncludes(_context.Set<T>().AsTracking().AsQueryable(), includeTree);
             target = await query.FirstOrDefaultAsync(
-                buildKeyPredicate<T>(key, key.Properties.Select(p => getPropertyValue(entity, p)).ToArray()),
+                buildKeyPredicate<T>(key, key.Properties.Select(property => getPropertyValue(entity, property)).ToArray()),
                 cancellationToken);
         }
 
@@ -150,11 +150,18 @@ public class GraphProcessor
         var param = Expression.Parameter(typeof(T), "x");
         Expression? predicate = null;
 
-        for (int i = 0; i < key.Properties.Count; i++)
+        for (var index = 0; index < key.Properties.Count; index++)
         {
-            var prop = key.Properties[i];
-            var member = Expression.Property(param, prop.Name);
-            var constant = Expression.Constant(keyValues[i], member.Type);
+            var property = key.Properties[index];
+            var efProperty = typeof(EF).GetMethod(nameof(EF.Property))!
+                .MakeGenericMethod(property.ClrType);
+            var member = Expression.Call(efProperty, param, Expression.Constant(property.Name));
+            var underlyingType = Nullable.GetUnderlyingType(property.ClrType);
+            Expression constant = keyValues[index] == null
+                ? Expression.Constant(null, property.ClrType)
+                : Expression.Constant(keyValues[index], underlyingType ?? property.ClrType);
+            if (constant.Type != member.Type)
+                constant = Expression.Convert(constant, member.Type);
             var equals = Expression.Equal(member, constant);
             predicate = predicate == null ? equals : Expression.AndAlso(predicate, equals);
         }
@@ -524,7 +531,7 @@ public class GraphProcessor
         addTrackedOwnedItems(targetOwner, prop, entityType, targetList);
 
         var newList = new List<object>(sourceList.Count);
-        if (key == null || key.Properties.Any(p => p.IsShadowProperty() || p.PropertyInfo == null || p.Name.StartsWith("__synthesized")))
+        if (key == null || key.Properties.Any(property => property.Name.StartsWith("__synthesized")))
         {
             foreach (var sourceItem in sourceList)
             {
@@ -565,6 +572,8 @@ public class GraphProcessor
                 else
                 {
                     attachAssociatedEntities(sourceItem, config);
+                    if (_context.Entry(sourceItem).State == EntityState.Detached)
+                        _context.Add(sourceItem);
                     newList.Add(sourceItem);
                 }
             }
@@ -765,13 +774,12 @@ public class GraphProcessor
             ?? _context.Model.GetEntityTypes().FirstOrDefault(entityType => entityType.ClrType.IsAssignableFrom(type));
     }
 
-    private static object? getPropertyValue(object entity, IProperty property)
+    private object? getPropertyValue(object entity, IProperty property)
     {
-        return property.PropertyInfo?.GetValue(entity)
-            ?? entity.GetType().GetProperty(property.Name)?.GetValue(entity);
+        return _context.Entry(entity).Property(property.Name).CurrentValue;
     }
 
-    private static EntityIdentity? getEntityIdentity(object entity, IKey key, out bool hasDefaultKey)
+    private EntityIdentity? getEntityIdentity(object entity, IKey key, out bool hasDefaultKey)
     {
         hasDefaultKey = false;
         var values = new object?[key.Properties.Count];
@@ -779,11 +787,7 @@ public class GraphProcessor
         for (var index = 0; index < key.Properties.Count; index++)
         {
             var property = key.Properties[index];
-            var propertyInfo = property.PropertyInfo ?? entity.GetType().GetProperty(property.Name);
-            if (property.IsShadowProperty() || propertyInfo == null)
-                return null;
-
-            values[index] = propertyInfo.GetValue(entity);
+            values[index] = getPropertyValue(entity, property);
             var valueType = Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType;
             if (values[index] == null || valueType.IsValueType && Equals(values[index], Activator.CreateInstance(valueType)))
                 hasDefaultKey = true;

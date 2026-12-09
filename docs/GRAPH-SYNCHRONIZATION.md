@@ -62,7 +62,7 @@ Una configuración por llamada prevalece sobre el registro estático para esa op
 9. Si no hay destino, añade la fuente al contexto.
 10. Si hay destino, actualiza escalares y reconciliar navegaciones.
 
-Una entidad se considera nueva para la búsqueda cuando su clave primaria completa tiene valores predeterminados. Las claves compuestas deben contener todas las propiedades con valores distintos de su valor predeterminado.
+Una entidad se considera nueva para la búsqueda cuando su clave primaria completa tiene valores predeterminados. Las claves compuestas deben contener todas las propiedades con valores distintos de su valor predeterminado. Los valores, incluidos los de claves sombra, se leen desde las entradas/metadatos de EF; los predicados de búsqueda también usan `EF.Property` para admitirlas.
 
 ## Reconcilación
 
@@ -85,9 +85,9 @@ Por tanto, una FK poblada por sí sola no garantiza que la relación se conserve
 Esta reconciliación se aplica cuando se encontró la entidad raíz existente que se va a actualizar:
 
 - Si la colección fuente es `null`, no se procesa ni reemplaza la colección destino; los elementos existentes permanecen intactos.
-- Si la clave primaria de los elementos se puede leer desde propiedades CLR no sintetizadas, una colección fuente vacía elimina los elementos destino y una colección con valores actualiza los elementos con identidad coincidente, agrega los nuevos y marca para eliminación los omitidos.
+- Si la entidad tiene una clave primaria CLR, sombra o compuesta, una colección fuente vacía elimina los elementos destino y una colección con valores actualiza los elementos con identidad coincidente, agrega los nuevos y marca para eliminación los omitidos. Las identidades se leen mediante los metadatos de seguimiento de EF Core.
 
-Si la clave es sombra, sintetizada o no tiene una propiedad CLR legible, el procesador usa una ruta distinta: para una colección fuente no nula reemplaza la colección destino por la lista fuente sin emparejar ni marcar explícitamente los elementos omitidos. En esta ruta no se garantiza que una lista vacía elimine todos los elementos persistidos ni que una lista con valores actualice/elimine por identidad; el resultado al guardar depende del seguimiento de EF Core y de la configuración de la relación. Una colección fuente `null` sigue siendo un no-op también en esta ruta.
+Si la clave es inexistente o sintetizada se usa la ruta alternativa: una colección fuente no nula reemplaza la colección destino sin emparejar ni marcar explícitamente los elementos omitidos. Una colección fuente `null` es no-op en ambas rutas.
 
 La validación rechaza:
 
