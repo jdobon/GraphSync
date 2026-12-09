@@ -257,44 +257,9 @@ public class GraphProcessor
                                 removeOwnedEntity(targetVal, nestedConfig);
                         }
                     }
-                    else if (targetVal == null)
-                    {
-                        var previousOwned = await findOwnedPrincipalByForeignKey(target, prop, cancellationToken);
-                        attachAssociatedEntities(sourceVal, nestedConfig!);
-                        _context.Add(sourceVal);
-                        prop.SetValue(target, sourceVal);
-                        if (previousOwned != null && !ReferenceEquals(previousOwned, sourceVal))
-                            removeOwnedEntity(previousOwned, nestedConfig);
-                    }
                     else
                     {
-                        var ownedType = findEntityType(sourceVal.GetType());
-                        var ownedKey = ownedType?.FindPrimaryKey();
-                        var sourceHasDefaultKey = false;
-                        var sourceIdentity = ownedKey == null
-                            ? null
-                            : getEntityIdentity(sourceVal, ownedKey, out sourceHasDefaultKey);
-                        var sourceIsNew = ownedKey != null && sourceIdentity != null && sourceHasDefaultKey;
-                        var targetIdentity = ownedKey == null
-                            ? null
-                            : getEntityIdentity(targetVal, ownedKey, out _);
-
-                        if (sourceIsNew)
-                        {
-                            attachAssociatedEntities(sourceVal, nestedConfig!);
-                            _context.Add(sourceVal);
-                            prop.SetValue(target, sourceVal);
-                            removeOwnedEntity(targetVal, nestedConfig);
-                        }
-                        else if (sourceIdentity != null && targetIdentity != null && !sourceIdentity.Equals(targetIdentity))
-                        {
-                            throw new InvalidOperationException(
-                                $"Owned reference '{type.Name}.{prop.Name}' cannot change identity from '{targetIdentity}' to '{sourceIdentity}'.");
-                        }
-                        else
-                        {
-                            await processEntity(sourceVal, targetVal, nestedConfig!, cancellationToken);
-                        }
+                        await syncOwnedReference(target, prop, sourceVal, targetVal, nestedConfig!, cancellationToken);
                     }
                     break;
 
@@ -307,6 +272,46 @@ public class GraphProcessor
                     break;
             }
         }
+    }
+
+    private async Task syncOwnedReference(
+        object owner,
+        PropertyInfo navigationProperty,
+        object sourceOwned,
+        object? targetOwned,
+        IEntityGraphConfig nestedConfig,
+        CancellationToken cancellationToken)
+    {
+        var existingOwned = targetOwned ?? await findOwnedPrincipalByForeignKey(owner, navigationProperty, cancellationToken);
+        var ownedType = findEntityType(sourceOwned.GetType());
+        var ownedKey = ownedType?.FindPrimaryKey();
+        var sourceHasDefaultKey = false;
+        var sourceIdentity = ownedKey == null
+            ? null
+            : getEntityIdentity(sourceOwned, ownedKey, out sourceHasDefaultKey);
+        var sourceIsNew = ownedKey != null && sourceIdentity != null && sourceHasDefaultKey;
+        var targetIdentity = ownedKey == null || existingOwned == null
+            ? null
+            : getEntityIdentity(existingOwned, ownedKey, out _);
+
+        if (existingOwned == null || sourceIsNew)
+        {
+            attachAssociatedEntities(sourceOwned, nestedConfig);
+            _context.Add(sourceOwned);
+            navigationProperty.SetValue(owner, sourceOwned);
+            if (existingOwned != null && !ReferenceEquals(existingOwned, sourceOwned))
+                removeOwnedEntity(existingOwned, nestedConfig);
+            return;
+        }
+
+        if (sourceIdentity != null && targetIdentity != null && !sourceIdentity.Equals(targetIdentity))
+        {
+            throw new InvalidOperationException(
+                $"Owned reference '{owner.GetType().Name}.{navigationProperty.Name}' cannot change identity from '{targetIdentity}' to '{sourceIdentity}'.");
+        }
+
+        navigationProperty.SetValue(owner, existingOwned);
+        await processEntity(sourceOwned, existingOwned, nestedConfig, cancellationToken);
     }
 
     private static void copyScalarProperties(

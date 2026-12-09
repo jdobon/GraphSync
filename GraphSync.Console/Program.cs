@@ -38,7 +38,8 @@ using (var context = new AppDbContext())
     var articuloDesconectado = new Articulo
     {
         ArticuloId = 1,
-        StockId = 1,
+        //StockId = 1,
+        // Obliga a eliminar el stock antiguo y crear un nuevo objeto
         Stock = new Stock
         {
             Cantidad = 99

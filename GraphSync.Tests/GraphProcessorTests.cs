@@ -139,6 +139,62 @@ public sealed class GraphProcessorTests
     }
 
     [TestMethod]
+    public async Task SyncGraph_ExistingArticleWithUnloadedOwnedReference_UpdatesRecoveredMatchingIdentity()
+    {
+        var databaseName = CreateDatabaseName();
+        SeedArticle(databaseName);
+
+        using var context = CreateContext(databaseName);
+        var article = context.Articulos.Include(value => value.Stock).Single(value => value.ArticuloId == 1);
+        var previousStock = article.Stock;
+        article.Stock = null!;
+        article.StockId = previousStock.StockId;
+        context.Entry(article).Reference(value => value.Stock).IsLoaded = true;
+        var source = new Articulo
+        {
+            ArticuloId = 1,
+            StockId = previousStock.StockId,
+            Stock = new Stock { StockId = previousStock.StockId, Cantidad = 42 }
+        };
+
+        var result = await new GraphProcessor(context).SyncGraphAsync(source, ConfigureArticleGraph());
+
+        Assert.AreSame(previousStock, result.Stock);
+        Assert.AreEqual(42, result.Stock.Cantidad);
+        Assert.AreEqual(EntityState.Modified, context.Entry(previousStock).State);
+        Assert.AreEqual(1, context.ChangeTracker.Entries<Stock>().Count());
+    }
+
+    [TestMethod]
+    public async Task SyncGraph_ExistingArticleWithUnloadedOwnedReferenceAndDifferentIdentity_Throws()
+    {
+        var databaseName = CreateDatabaseName();
+        SeedArticle(databaseName);
+
+        using var context = CreateContext(databaseName);
+        var article = context.Articulos.Include(value => value.Stock).Single(value => value.ArticuloId == 1);
+        var previousStock = article.Stock;
+        article.Stock = null!;
+        article.StockId = previousStock.StockId;
+        context.Entry(article).Reference(value => value.Stock).IsLoaded = true;
+        var source = new Articulo
+        {
+            ArticuloId = 1,
+            StockId = 99,
+            Stock = new Stock { StockId = 99, Cantidad = 42 }
+        };
+
+        var exception = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            async () => await new GraphProcessor(context).SyncGraphAsync(source, ConfigureArticleGraph()));
+
+        Assert.Contains("cannot change identity", exception.Message);
+        Assert.AreEqual(10, previousStock.Cantidad);
+        Assert.AreEqual(EntityState.Unchanged, context.Entry(previousStock).State);
+        Assert.AreEqual(EntityState.Detached, context.Entry(source.Stock).State);
+        Assert.AreEqual(1, context.ChangeTracker.Entries<Stock>().Count());
+    }
+
+    [TestMethod]
     public async Task SyncGraph_ExistingArticleWithDifferentOwnedReferenceIdentity_Throws()
     {
         var databaseName = CreateDatabaseName();
