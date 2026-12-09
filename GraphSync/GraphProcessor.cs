@@ -47,7 +47,7 @@ public class GraphProcessor
                 throw new InvalidOperationException($"Cannot delete {typeof(T).Name} without a complete, non-default primary key.");
 
             var includeTree = IncludeHelper.BuildIncludeTree(typeof(T), config);
-            var query = IncludeHelper.ApplyIncludes(_context.Set<T>().AsQueryable(), includeTree);
+            var query = IncludeHelper.ApplyIncludes(_context.Set<T>().AsTracking().AsQueryable(), includeTree);
             target = await query.FirstOrDefaultAsync(
                 buildKeyPredicate<T>(key, key.Properties.Select(p => getPropertyValue(entity, p)).ToArray()),
                 cancellationToken);
@@ -103,7 +103,7 @@ public class GraphProcessor
         validateOwnedLists(source, config, new HashSet<object>(ReferenceEqualityComparer.Instance));
 
         var includeTree = IncludeHelper.BuildIncludeTree(typeof(T), config);
-        var query = IncludeHelper.ApplyIncludes(_context.Set<T>().AsQueryable(), includeTree);
+        var query = IncludeHelper.ApplyIncludes(_context.Set<T>().AsTracking().AsQueryable(), includeTree);
 
         var entityType = _context.Model.FindEntityType(typeof(T));
         var key = entityType?.FindPrimaryKey()
