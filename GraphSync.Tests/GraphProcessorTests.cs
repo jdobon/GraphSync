@@ -434,6 +434,86 @@ public sealed class GraphProcessorTests
         Assert.AreEqual(EntityState.Modified, context.Entry(result).State);
     }
     [TestMethod]
+    public async Task SyncGraph_UsesEfMetadataForConfiguredScalarAndOwnedCollectionSync()
+    {
+        using var context = CreateContext();
+        var existing = new ScalarSyncEntity
+        {
+            ScalarSyncEntityId = 7,
+            Payload = [1],
+            NotMappedValue = "target-only",
+            ComputedValue = 5,
+            Children = [
+                new ScalarSyncChild { ScalarSyncChildId = 11, Value = "original" },
+                new ScalarSyncChild { ScalarSyncChildId = 12, Value = "removed" }
+            ]
+        };
+        context.ScalarSyncEntities.Add(existing);
+        context.SaveChanges();
+
+        var source = new ScalarSyncEntity
+        {
+            ScalarSyncEntityId = 7,
+            Payload = [2],
+            NotMappedValue = "source-only",
+            ComputedValue = 99,
+            Children = [
+                new ScalarSyncChild { ScalarSyncChildId = 11, Value = "updated" },
+                new ScalarSyncChild { ScalarSyncChildId = 13, Value = "added" }
+            ]
+        };
+        var configure = (EntityGraphConfig<ScalarSyncEntity> config) => config
+            .OwnedList(entity => entity.Children);
+
+        var result = await new GraphProcessor(context).SyncGraphAsync(source, configure);
+
+        Assert.AreSame(existing, result);
+        CollectionAssert.AreEqual(new byte[] { 2 }, result.Payload);
+        Assert.AreEqual("target-only", result.NotMappedValue);
+        Assert.AreEqual(5, result.ComputedValue);
+        Assert.AreEqual(2, result.Children.Count);
+        Assert.AreEqual("updated", result.Children.Single(child => child.ScalarSyncChildId == 11).Value);
+        Assert.AreEqual("added", result.Children.Single(child => child.ScalarSyncChildId == 13).Value);
+        Assert.AreEqual(EntityState.Deleted, context.Entry(context.ChangeTracker.Entries<ScalarSyncChild>()
+            .Single(entry => entry.Entity.ScalarSyncChildId == 12).Entity).State);
+    }
+
+    [TestMethod]
+    public async Task SyncGraph_WithoutGraphConfiguration_CopiesOnlyMappedModifiableProperties()
+    {
+        using var context = CreateContext();
+        var existing = new ScalarSyncEntity
+        {
+            ScalarSyncEntityId = 8,
+            Payload = [1],
+            NotMappedValue = "target-only",
+            ComputedValue = 5,
+            Children = [new ScalarSyncChild { ScalarSyncChildId = 21, Value = "preserved" }]
+        };
+        context.ScalarSyncEntities.Add(existing);
+        context.SaveChanges();
+        var existingCollection = existing.Children;
+
+        var source = new ScalarSyncEntity
+        {
+            ScalarSyncEntityId = 8,
+            Payload = [2],
+            NotMappedValue = "source-only",
+            ComputedValue = 99,
+            Children = [new ScalarSyncChild { ScalarSyncChildId = 22, Value = "not-synced" }]
+        };
+
+        var result = await new GraphProcessor(context).SyncGraphAsync(source);
+
+        Assert.AreSame(existing, result);
+        CollectionAssert.AreEqual(new byte[] { 2 }, result.Payload);
+        Assert.AreEqual("target-only", result.NotMappedValue);
+        Assert.AreEqual(5, result.ComputedValue);
+        Assert.AreSame(existingCollection, result.Children);
+        Assert.AreEqual(21, result.Children.Single().ScalarSyncChildId);
+    }
+
+    [TestMethod]
     public async Task DeleteGraph_DisconnectedKeyNotFound_DoesNothing()
     {
         using var context = CreateContext();
@@ -633,6 +713,8 @@ internal sealed class GraphProcessorTestDbContext(DbContextOptions<GraphProcesso
     public DbSet<Stock> Stocks => Set<Stock>();
     public DbSet<Temporada> Temporadas => Set<Temporada>();
     public DbSet<TipoIdioma> TiposIdiomas => Set<TipoIdioma>();
+    public DbSet<ScalarSyncEntity> ScalarSyncEntities => Set<ScalarSyncEntity>();
+    public DbSet<ScalarSyncChild> ScalarSyncChildren => Set<ScalarSyncChild>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -675,5 +757,33 @@ internal sealed class GraphProcessorTestDbContext(DbContextOptions<GraphProcesso
             builder.HasOne(price => price.Temporada).WithMany(season => season.Precios).HasForeignKey(price => price.TemporadaId);
         });
         modelBuilder.Entity<Temporada>().HasKey(season => season.TemporadaId);
+        modelBuilder.Entity<ScalarSyncEntity>(builder =>
+        {
+            builder.HasKey(entity => entity.ScalarSyncEntityId);
+            builder.Property(entity => entity.ComputedValue)
+                .ValueGeneratedOnAddOrUpdate()
+                .Metadata.SetAfterSaveBehavior(Microsoft.EntityFrameworkCore.Metadata.PropertySaveBehavior.Ignore);
+            builder.HasMany(entity => entity.Children)
+                .WithOne()
+                .HasForeignKey(child => child.ScalarSyncEntityId);
+        });
+        modelBuilder.Entity<ScalarSyncChild>().HasKey(child => child.ScalarSyncChildId);
     }
+}
+
+internal sealed class ScalarSyncEntity
+{
+    public int ScalarSyncEntityId { get; set; }
+    public byte[] Payload { get; set; } = [];
+    [System.ComponentModel.DataAnnotations.Schema.NotMapped]
+    public string NotMappedValue { get; set; } = string.Empty;
+    public int ComputedValue { get; set; }
+    public ICollection<ScalarSyncChild> Children { get; set; } = new List<ScalarSyncChild>();
+}
+
+internal sealed class ScalarSyncChild
+{
+    public int ScalarSyncChildId { get; set; }
+    public int ScalarSyncEntityId { get; set; }
+    public string Value { get; set; } = string.Empty;
 }

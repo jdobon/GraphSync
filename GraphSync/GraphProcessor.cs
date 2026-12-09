@@ -133,14 +133,7 @@ public class GraphProcessor
             return target;
         }
 
-        var keyProps = key.Properties.Select(p => p.Name).ToHashSet();
-        foreach (var prop in getCachedProperties(typeof(T)))
-        {
-            if (!prop.CanWrite || keyProps.Contains(prop.Name))
-                continue;
-
-            prop.SetValue(target, prop.GetValue(source));
-        }
+        copyScalarProperties(source, target, findEntityType(source.GetType()) ?? entityType, config);
 
         return target;
     }
@@ -222,32 +215,11 @@ public class GraphProcessor
         if (source == null || target == null) return;
 
         var type = source.GetType();
+        var entityType = findEntityType(type)
+            ?? throw new InvalidOperationException($"Cannot determine EF entity type for {type.Name}.");
+        copyScalarProperties(source, target, entityType, config);
 
-        var entityType = findEntityType(type);
-        var keyProps = entityType?.FindPrimaryKey()?.Properties.Select(p => p.Name).ToHashSet() ?? new();
-        var ownedForeignKeyProps = entityType?.GetNavigations()
-            .Where(navigation => navigation.IsOnDependent && navigation.PropertyInfo != null &&
-                config.GetNavigationType(navigation.PropertyInfo) is EntityNavigationType.Owned or EntityNavigationType.OwnedList)
-            .SelectMany(navigation => navigation.ForeignKey.Properties)
-            .Select(property => property.Name)
-            .ToHashSet() ?? new();
         var props = getCachedProperties(type);
-
-        // Actualiza propiedades escalares
-        foreach (var prop in props)
-        {
-            if (!prop.CanWrite || (prop.PropertyType.IsClass && prop.PropertyType != typeof(string)))
-                continue;
-
-            if (keyProps.Contains(prop.Name) || ownedForeignKeyProps.Contains(prop.Name))
-                continue;
-
-            var sourceVal = prop.GetValue(source);
-            var targetVal = prop.GetValue(target);
-
-            if (!Equals(sourceVal, targetVal))
-                prop.SetValue(target, sourceVal);
-        }
 
         // Procesa propiedades de navegación
         foreach (var prop in props)
@@ -326,6 +298,53 @@ public class GraphProcessor
                 case EntityNavigationType.Associated:
                 case EntityNavigationType.AssociatedList:
                     break;
+            }
+        }
+    }
+
+    private static void copyScalarProperties(
+        object source,
+        object target,
+        IEntityType entityType,
+        IEntityGraphConfig? config)
+    {
+        var keyProperties = entityType.FindPrimaryKey()?.Properties
+            .Select(property => property.Name)
+            .ToHashSet() ?? new HashSet<string>();
+        var ownedForeignKeyProperties = config == null
+            ? new HashSet<string>()
+            : entityType.GetNavigations()
+                .Where(navigation => navigation.IsOnDependent && navigation.PropertyInfo != null &&
+                    config.GetNavigationType(navigation.PropertyInfo) is EntityNavigationType.Owned or EntityNavigationType.OwnedList)
+                .SelectMany(navigation => navigation.ForeignKey.Properties)
+                .Select(property => property.Name)
+                .ToHashSet();
+
+        foreach (var property in entityType.GetProperties())
+        {
+            var propertyInfo = property.PropertyInfo;
+            var fieldInfo = property.FieldInfo;
+            if (property.IsShadowProperty() ||
+                keyProperties.Contains(property.Name) ||
+                ownedForeignKeyProperties.Contains(property.Name) ||
+                property.GetAfterSaveBehavior() == PropertySaveBehavior.Ignore ||
+                (propertyInfo?.SetMethod == null && fieldInfo == null))
+            {
+                continue;
+            }
+
+            var sourceValue = propertyInfo != null
+                ? propertyInfo.GetValue(source)
+                : fieldInfo!.GetValue(source);
+            var targetValue = propertyInfo != null
+                ? propertyInfo.GetValue(target)
+                : fieldInfo!.GetValue(target);
+            if (!Equals(sourceValue, targetValue))
+            {
+                if (propertyInfo?.SetMethod != null)
+                    propertyInfo.SetValue(target, sourceValue);
+                else
+                    fieldInfo!.SetValue(target, sourceValue);
             }
         }
     }

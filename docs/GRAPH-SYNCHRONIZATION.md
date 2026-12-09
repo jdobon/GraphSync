@@ -68,7 +68,7 @@ Una entidad se considera nueva para la búsqueda cuando su clave primaria comple
 
 ### Propiedades escalares
 
-Las propiedades escalares escribibles distintas de la clave primaria se copian del objeto fuente al destino rastreado.
+Las propiedades escalares se enumeran desde los metadatos del modelo de EF Core, no mediante reflexión sobre todas las propiedades CLR. Se excluyen las claves primarias, las FK gestionadas por navegaciones propias y las propiedades que EF marca como no modificables después de guardar. Así, propiedades no mapeadas y navegaciones (incluidas las colecciones declaradas mediante interfaces) no se copian como escalares; los tipos escalares CLR como `byte[]` sí se sincronizan, y EF aplica los conversores configurados al guardar. Esta regla se aplica también cuando no hay configuración de grafo.
 
 ### Referencias propias
 
