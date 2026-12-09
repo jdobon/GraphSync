@@ -48,10 +48,11 @@
 ## Reglas de sincronización de grafos
 
 - `GraphProcessor.SyncGraph` localiza por clave, carga el Include tree, normaliza, repara claves foráneas, procesa asociaciones y reconcilia las listas propias.
+- Forzar `AsTracking()` en todas las consultas de carga/búsqueda de `GraphProcessor` (sincronización, eliminación y recuperación de referencias), independientemente de `ChangeTracker.QueryTrackingBehavior`; el procesador requiere destinos rastreados para reconciliar el grafo.
 - Para una referencia `Owned` informada, sincronizar su contenido: actualizar el destino si coincide la identidad o agregarlo si no hay destino; si la identidad difiere de una referencia existente, lanzar `InvalidOperationException`.
 - Para una referencia `Owned` nula durante la actualización de una raíz existente, conservar/restablecer la relación si la FK permite recuperar una entidad existente, sin sincronizar contenido desde la navegación ausente. Si la FK está vacía o no resuelve a una entidad existente, eliminar la relación y marcar el dependiente propio anterior para eliminación.
-- Para `OwnedList`, una fuente `null` es no-op. Solo cuando la clave se lee desde una propiedad CLR no sintetizada, una lista vacía elimina los elementos existentes y una lista con valores reconcilia altas, modificaciones y bajas por identidad.
-- Si la clave de elementos de `OwnedList` es sombra, sintetizada o no tiene propiedad CLR legible, no asumir reconciliación por identidad: la lista fuente no nula reemplaza la colección destino, sin garantías sobre altas, actualizaciones o eliminación persistente de omitidos; el efecto final depende del seguimiento y de EF Core al guardar.
+- Para `OwnedList`, una fuente `null` es no-op. Con una clave no sintetizada, reconciliar altas, modificaciones y bajas por identidad mediante metadatos de EF Core, también para claves sombra y compuestas; una lista vacía elimina los elementos existentes.
+- Solo usar reemplazo sin reconciliación por identidad cuando la clave de elementos sea inexistente o sintetizada.
 - `GraphProcessor.DeleteGraph` elimina recursivamente entidades navegadas como propiedad propia sin eliminar entidades asociadas.
 - No eliminar ni desconectar entidades asociadas que no estén incluidas en la operación solicitada.
 - Reconciliar listas propias por identidad; validar elementos nulos y claves duplicadas antes de modificar el contexto.

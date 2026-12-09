@@ -381,7 +381,43 @@ public class GraphProcessor
         if (hasDefaultKey)
             return null;
 
-        return await _context.FindAsync(navigation.TargetEntityType.ClrType, principalKeyValues, cancellationToken);
+        var principalKey = navigation.ForeignKey.PrincipalKey;
+        var queryMethod = typeof(GraphProcessor)
+            .GetMethod(nameof(findByPropertiesAsync), BindingFlags.Instance | BindingFlags.NonPublic)!
+            .MakeGenericMethod(navigation.TargetEntityType.ClrType);
+        var queryTask = (Task<object?>)queryMethod.Invoke(
+            this,
+            [principalKey.Properties, principalKeyValues, cancellationToken])!;
+        return await queryTask;
+    }
+
+    private async Task<object?> findByPropertiesAsync<TEntity>(
+        IReadOnlyList<IProperty> properties,
+        object?[] values,
+        CancellationToken cancellationToken)
+        where TEntity : class
+    {
+        var parameter = Expression.Parameter(typeof(TEntity), "entity");
+        Expression? predicate = null;
+        for (var index = 0; index < properties.Count; index++)
+        {
+            var property = properties[index];
+            var efProperty = typeof(EF).GetMethod(nameof(EF.Property))!
+                .MakeGenericMethod(property.ClrType);
+            var member = Expression.Call(efProperty, parameter, Expression.Constant(property.Name));
+            var underlyingType = Nullable.GetUnderlyingType(property.ClrType);
+            Expression constant = Expression.Constant(values[index], underlyingType ?? property.ClrType);
+            if (constant.Type != member.Type)
+                constant = Expression.Convert(constant, member.Type);
+
+            var equals = Expression.Equal(member, constant);
+            predicate = predicate == null ? equals : Expression.AndAlso(predicate, equals);
+        }
+
+        var typedQuery = _context.Set<TEntity>().AsTracking().AsQueryable();
+        return await typedQuery.FirstOrDefaultAsync(
+            Expression.Lambda<Func<TEntity, bool>>(predicate!, parameter),
+            cancellationToken);
     }
 
     private static bool isDefaultKeyValue(object? value, Type type)

@@ -13,6 +13,8 @@ Este documento describe el flujo implementado por `GraphSync.GraphProcessor` y s
 
 Las operaciones de persistencia del procesador son asíncronas y aceptan un `CancellationToken` opcional:
 
+`GraphProcessor` requiere que los destinos cargados estén rastreados para modificarlos y reconciliar sus navegaciones. Por eso fuerza `AsTracking()` en cada consulta de búsqueda de `SyncGraphAsync`, `DeleteGraphAsync` y recuperación de referencias propias, independientemente de `ChangeTracker.QueryTrackingBehavior` (incluso si el consumidor configuró `NoTracking`).
+
 ```csharp
 var actualizada = await processor.SyncGraphAsync(articulo, cancellationToken: cancellationToken);
 await processor.DeleteGraphAsync(articulo, cancellationToken: cancellationToken);
@@ -45,7 +47,7 @@ Una configuración por llamada prevalece sobre el registro estático para esa op
 | Tipo | Comportamiento |
 |---|---|
 | `Owned` | Navegación propia de referencia. Su comportamiento depende de si la navegación fuente está informada y de si la FK permite resolver una entidad existente; véase [Referencias propias](#referencias-propias). |
-| `OwnedList` | Colección propia. Si los elementos tienen claves legibles desde propiedades CLR, se reconcilia por identidad; véase [Colecciones propias](#colecciones-propias). Detecta claves duplicadas y elementos nulos en la fuente. |
+| `OwnedList` | Colección propia. Si los elementos tienen una clave no sintetizada, se reconcilia por identidad usando metadatos EF, incluidas claves sombra; véase [Colecciones propias](#colecciones-propias). Detecta claves duplicadas y elementos nulos en la fuente. |
 | `Associated` | Adjunta una entidad asociada si EF no la tiene ya rastreada. No se elimina junto al grafo raíz. |
 | `AssociatedList` | Adjunta elementos asociados y los conserva independientes del grafo de eliminación. |
 
@@ -57,7 +59,7 @@ Una configuración por llamada prevalece sobre el registro estático para esa op
 4. Repara claves foráneas y valida listas propias.
 5. Construye el árbol `Include` solamente para navegaciones propias.
 6. Obtiene la clave primaria EF del tipo raíz.
-7. Obtiene la identidad de la entidad fuente y busca el destino si la clave no está vacía mediante `FirstOrDefaultAsync`.
+7. Obtiene la identidad de la entidad fuente y busca el destino si la clave no está vacía mediante `FirstOrDefaultAsync` sobre una consulta `AsTracking()`.
 8. Adjunta entidades asociadas.
 9. Si no hay destino, añade la fuente al contexto.
 10. Si hay destino, actualiza escalares y reconciliar navegaciones.
@@ -75,7 +77,7 @@ Las propiedades escalares se enumeran desde los metadatos del modelo de EF Core,
 Esta reconciliación se aplica cuando se encontró la entidad raíz existente que se va a actualizar:
 
 - Si la navegación fuente está informada, se sincroniza su contenido con la referencia propia del destino. Si ambas representan la misma identidad, se actualizan sus propiedades. Si la navegación destino no está cargada, se intenta recuperar la referencia desde la FK antes de decidir que no existe; la misma comparación de identidad se aplica tanto a la navegación cargada como a la recuperada. Si no existe destino y la referencia fuente tiene clave no predeterminada, se agrega la entidad fuente y se adjuntan sus asociaciones anidadas. Una referencia fuente con clave predeterminada se trata como nueva y reemplaza la referencia anterior. Si la identidad fuente explícita difiere de una identidad destino existente, se lanza `InvalidOperationException`.
-- Si la navegación fuente es `null` y la FK identifica una entidad existente, se recupera esa entidad y se conserva o restablece la relación. No se sincroniza el contenido de esa entidad desde la navegación fuente, porque está ausente.
+- Si la navegación fuente es `null` y la FK identifica una entidad existente, se recupera esa entidad comparando las propiedades de la clave principal referenciada por la relación (incluidas claves alternativas y propiedades sombra), y se conserva o restablece la relación. No se sincroniza el contenido de esa entidad desde la navegación fuente, porque está ausente.
 - Si la navegación fuente es `null` y la FK está vacía o no identifica una entidad existente, se elimina la relación y el dependiente propio anterior se marca para eliminación.
 
 Por tanto, una FK poblada por sí sola no garantiza que la relación se conserve: debe poder resolverse a una entidad existente. La FK se usa para resolver la referencia únicamente cuando la navegación fuente está ausente.
@@ -119,7 +121,7 @@ Esto permite que `SyncGraphAsync` cargue las entidades propias necesarias sin es
 
 ## Eliminación
 
-`DeleteGraphAsync` carga el grafo por clave si la entidad pasada está desconectada. Después marca el destino raíz y las entidades propias recorridas como `Deleted`.
+`DeleteGraphAsync` carga el grafo por clave con una consulta `AsTracking()` si la entidad pasada está desconectada, aunque el contexto tenga `QueryTrackingBehavior.NoTracking`. Después marca el destino raíz y las entidades propias recorridas como `Deleted`.
 
 Las entidades asociadas nunca se marcan recursivamente como eliminadas por esta operación.
 
@@ -141,7 +143,7 @@ La cobertura existente incluye:
 - Detección de claves predeterminadas en entidades asociadas, normalización por identidad rastreada y configuración explícita que prevalece sobre la configuración global.
 - Reparación de FK/PK desde ambos sentidos, búsqueda por identidad recuperada de un elemento hijo y conflictos de claves.
 - Rechazo de elementos nulos y claves duplicadas en listas propias, incluyendo claves compuestas.
-- `DeleteGraphAsync` sobre entidades rastreadas y desconectadas, preservando las asociaciones; también cubre una clave no encontrada y una clave incompleta.
+- `DeleteGraphAsync` sobre entidades rastreadas y desconectadas, preservando las asociaciones; también cubre `QueryTrackingBehavior.NoTracking`, una clave no encontrada y una clave incompleta.
 - Sincronización de escalares sin configuración de navegación y rechazo de una fuente `null`.
 
 El proveedor InMemory prueba la lógica de reconciliación y seguimiento de EF Core, pero no sustituye pruebas contra SQL Server para comportamiento específico del proveedor, consultas relacionales o migraciones. No ejecutes la aplicación de consola para validar estas pruebas: su inicio elimina y recrea la base LocalDB de demostración.

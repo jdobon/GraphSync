@@ -71,7 +71,7 @@ var actualizado = await processor.SyncGraphAsync(articuloDesconectado);
 await context.SaveChangesAsync();
 ```
 
-`SyncGraphAsync` busca la entidad por clave primaria de forma asíncrona, carga las navegaciones propias configuradas, actualiza escalares y reconcilia colecciones propias. Si no encuentra la entidad, la añade como nueva. `SyncGraphAsync` y `DeleteGraphAsync` aceptan un `CancellationToken` opcional.
+`SyncGraphAsync` busca la entidad por clave primaria de forma asíncrona, carga las navegaciones propias configuradas, actualiza escalares y reconcilia colecciones propias. Si no encuentra la entidad, la añade como nueva. `SyncGraphAsync` y `DeleteGraphAsync` aceptan un `CancellationToken` opcional. El procesador fuerza `AsTracking()` en sus consultas de búsqueda, aunque el contexto tenga `QueryTrackingBehavior.NoTracking`, porque necesita modificar y reconciliar las entidades destino rastreadas.
 
 ### Eliminar un grafo
 

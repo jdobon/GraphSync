@@ -56,6 +56,7 @@ public sealed class GraphProcessorTests
 
         using (var context = CreateContext(databaseName))
         {
+            context.ChangeTracker.QueryTrackingBehavior = QueryTrackingBehavior.NoTracking;
             var newPrice = new Precio { Valor = 30m };
 
             var source = new Articulo
@@ -121,6 +122,42 @@ public sealed class GraphProcessorTests
         Assert.AreEqual(8, result.Stock.StockId);
         Assert.AreEqual(EntityState.Unchanged, context.Entry(result.Stock).State);
         Assert.AreEqual(10, result.Stock.Cantidad);
+    }
+
+    [TestMethod]
+    public async Task SyncGraph_NullOwnedReference_ResolvesShadowAlternatePrincipalKey()
+    {
+        using var context = CreateContext();
+        var principal = new AlternateKeyPrincipal { AlternateKeyPrincipalId = 1, Name = "Referenced" };
+        var dependent = new AlternateKeyDependent
+        {
+            AlternateKeyDependentId = 5,
+            PrincipalCode = 42,
+            Reference = principal
+        };
+        context.Entry(principal).Property<int>("AlternateCode").CurrentValue = 42;
+        context.AlternateKeyDependents.Add(dependent);
+        context.SaveChanges();
+        context.ChangeTracker.Clear();
+        context.ChangeTracker.QueryTrackingBehavior = QueryTrackingBehavior.NoTracking;
+
+        var source = new AlternateKeyDependent
+        {
+            AlternateKeyDependentId = 5,
+            PrincipalCode = 42,
+            Reference = null
+        };
+        var configure = (EntityGraphConfig<AlternateKeyDependent> config) => config
+            .Owned(entity => entity.Reference);
+
+        var result = await new GraphProcessor(context).SyncGraphAsync(source, configure);
+
+        Assert.IsNotNull(result.Reference);
+        Assert.AreEqual(1, result.Reference.AlternateKeyPrincipalId);
+        Assert.AreEqual(42, context.Entry(result.Reference).Property<int>("AlternateCode").CurrentValue);
+        Assert.AreEqual(EntityState.Unchanged, context.Entry(result.Reference).State);
+        Assert.AreEqual(0, context.ChangeTracker.Entries<AlternateKeyPrincipal>()
+            .Count(entry => entry.State == EntityState.Deleted));
     }
 
     [TestMethod]
@@ -679,6 +716,7 @@ public sealed class GraphProcessorTests
 
         using (var context = CreateContext(databaseName))
         {
+            context.ChangeTracker.QueryTrackingBehavior = QueryTrackingBehavior.NoTracking;
             await new GraphProcessor(context).DeleteGraphAsync(new Articulo { ArticuloId = 1 }, ConfigureArticleGraph());
             Assert.AreEqual(EntityState.Deleted, context.ChangeTracker.Entries<Articulo>().Single().State);
             Assert.AreEqual(EntityState.Deleted, context.ChangeTracker.Entries<Stock>().Single().State);
@@ -824,6 +862,8 @@ internal sealed class GraphProcessorTestDbContext(DbContextOptions<GraphProcesso
     public DbSet<ScalarSyncChild> ScalarSyncChildren => Set<ScalarSyncChild>();
     public DbSet<ShadowKeySyncEntity> ShadowKeySyncEntities => Set<ShadowKeySyncEntity>();
     public DbSet<ShadowKeySyncItem> ShadowKeySyncItems => Set<ShadowKeySyncItem>();
+    public DbSet<AlternateKeyDependent> AlternateKeyDependents => Set<AlternateKeyDependent>();
+    public DbSet<AlternateKeyPrincipal> AlternateKeyPrincipals => Set<AlternateKeyPrincipal>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -890,7 +930,34 @@ internal sealed class GraphProcessorTestDbContext(DbContextOptions<GraphProcesso
             builder.Property<int>("ShadowItemKey");
             builder.HasKey("ShadowItemKey");
         });
+        modelBuilder.Entity<AlternateKeyPrincipal>(builder =>
+        {
+            builder.HasKey(entity => entity.AlternateKeyPrincipalId);
+            builder.Property<int>("AlternateCode");
+            builder.HasAlternateKey("AlternateCode");
+        });
+        modelBuilder.Entity<AlternateKeyDependent>(builder =>
+        {
+            builder.HasKey(entity => entity.AlternateKeyDependentId);
+            builder.HasOne(entity => entity.Reference)
+                .WithMany()
+                .HasForeignKey(entity => entity.PrincipalCode)
+                .HasPrincipalKey("AlternateCode");
+        });
     }
+}
+
+internal sealed class AlternateKeyDependent
+{
+    public int AlternateKeyDependentId { get; set; }
+    public int PrincipalCode { get; set; }
+    public AlternateKeyPrincipal? Reference { get; set; }
+}
+
+internal sealed class AlternateKeyPrincipal
+{
+    public int AlternateKeyPrincipalId { get; set; }
+    public string Name { get; set; } = string.Empty;
 }
 
 internal sealed class ShadowKeySyncEntity
