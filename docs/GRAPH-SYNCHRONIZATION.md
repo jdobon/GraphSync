@@ -64,7 +64,7 @@ Una configuración por llamada prevalece sobre el registro estático para esa op
 9. Si no hay destino, añade la fuente al contexto.
 10. Si hay destino, actualiza escalares y reconciliar navegaciones.
 
-Una entidad se considera nueva para la búsqueda cuando su clave primaria completa tiene valores predeterminados. Las claves compuestas deben contener todas las propiedades con valores distintos de su valor predeterminado. Los valores, incluidos los de claves sombra, se leen desde las entradas/metadatos de EF; los predicados de búsqueda también usan `EF.Property` para admitirlas.
+Una entidad se considera nueva para la búsqueda cuando su clave primaria completa tiene valores predeterminados. Las claves compuestas deben contener todas las propiedades con valores distintos de su valor predeterminado. El helper interno `EntityPropertyAccessor` centraliza lectura/escritura basada en `IProperty`, obtención y comparación estructural de identidades, y detección de claves predeterminadas. Usa `EntityEntry.Property`, por lo que incluye propiedades sombra; los predicados de búsqueda usan `EF.Property` para admitirlas también.
 
 ## Reconcilación
 

@@ -15,13 +15,15 @@ namespace GraphSync;
 public class GraphProcessor
 {
     private readonly DbContext _context;
-    
+    private readonly EntityPropertyAccessor _propertyAccessor;
+
     // Cache for type properties to avoid repeated reflection
     private static readonly ConcurrentDictionary<Type, PropertyInfo[]> _typePropertiesCache = new();
 
     public GraphProcessor(DbContext context)
     {
         _context = context;
+        _propertyAccessor = new EntityPropertyAccessor(context);
     }
 
     public async Task DeleteGraphAsync<T>(
@@ -32,8 +34,9 @@ public class GraphProcessor
         if (entity == null) return;
 
         var config = resolveConfig(configure);
-        var entityType = _context.Model.FindEntityType(typeof(T));
-        var key = entityType?.FindPrimaryKey()
+        var entityType = _context.Model.FindEntityType(typeof(T))
+            ?? throw new InvalidOperationException($"Cannot determine entity type for {typeof(T).Name}.");
+        var key = entityType.FindPrimaryKey()
             ?? throw new InvalidOperationException($"Cannot determine key for type {typeof(T).Name}");
 
         object? target = _context.Entry(entity).State != EntityState.Detached
@@ -42,14 +45,14 @@ public class GraphProcessor
 
         if (target == null)
         {
-            var identity = getEntityIdentity(entity, key, out var hasDefaultKey);
+            var identity = _propertyAccessor.GetEntityIdentity(entity, entityType, out var hasDefaultKey);
             if (identity == null || hasDefaultKey)
                 throw new InvalidOperationException($"Cannot delete {typeof(T).Name} without a complete, non-default primary key.");
 
             var includeTree = IncludeHelper.BuildIncludeTree(typeof(T), config);
             var query = IncludeHelper.ApplyIncludes(_context.Set<T>().AsTracking().AsQueryable(), includeTree);
             target = await query.FirstOrDefaultAsync(
-                buildKeyPredicate<T>(key, key.Properties.Select(property => getPropertyValue(entity, property)).ToArray()),
+                buildKeyPredicate<T>(key, key.Properties.Select(property => _propertyAccessor.GetValue(entity, property)).ToArray()),
                 cancellationToken);
         }
 
@@ -105,15 +108,16 @@ public class GraphProcessor
         var includeTree = IncludeHelper.BuildIncludeTree(typeof(T), config);
         var query = IncludeHelper.ApplyIncludes(_context.Set<T>().AsTracking().AsQueryable(), includeTree);
 
-        var entityType = _context.Model.FindEntityType(typeof(T));
-        var key = entityType?.FindPrimaryKey()
+        var entityType = _context.Model.FindEntityType(typeof(T))
+            ?? throw new InvalidOperationException($"Cannot determine entity type for {typeof(T).Name}.");
+        var key = entityType.FindPrimaryKey()
             ?? throw new InvalidOperationException($"Cannot determine key for type {typeof(T).Name}");
-        var identity = getEntityIdentity(source, key, out var hasDefaultKey);
+        var identity = _propertyAccessor.GetEntityIdentity(source, entityType, out var hasDefaultKey);
 
         var target = identity == null || hasDefaultKey
             ? null
             : await query.FirstOrDefaultAsync(
-                buildKeyPredicate<T>(key, key.Properties.Select(p => getPropertyValue(source, p)).ToArray()),
+                buildKeyPredicate<T>(key, key.Properties.Select(property => _propertyAccessor.GetValue(source, property)).ToArray()),
                 cancellationToken);
 
         normalize(source, config);
@@ -199,7 +203,7 @@ public class GraphProcessor
 
                     if (key != null)
                     {
-                        var identity = getEntityIdentity(item, key, out var hasDefaultKey);
+                        var identity = _propertyAccessor.GetEntityIdentity(item, key, out var hasDefaultKey);
                         if (identity != null && !hasDefaultKey && !identities.Add(identity))
                         {
                             throw new InvalidOperationException(
@@ -286,13 +290,13 @@ public class GraphProcessor
         var ownedType = findEntityType(sourceOwned.GetType());
         var ownedKey = ownedType?.FindPrimaryKey();
         var sourceHasDefaultKey = false;
-        var sourceIdentity = ownedKey == null
+        var sourceIdentity = ownedType == null || ownedKey == null
             ? null
-            : getEntityIdentity(sourceOwned, ownedKey, out sourceHasDefaultKey);
+            : _propertyAccessor.GetEntityIdentity(sourceOwned, ownedType, out sourceHasDefaultKey);
         var sourceIsNew = ownedKey != null && sourceIdentity != null && sourceHasDefaultKey;
         var targetIdentity = ownedKey == null || existingOwned == null
             ? null
-            : getEntityIdentity(existingOwned, ownedKey, out _);
+            : _propertyAccessor.GetEntityIdentity(existingOwned, ownedKey, out _);
 
         if (existingOwned == null || sourceIsNew)
         {
@@ -304,7 +308,7 @@ public class GraphProcessor
             return;
         }
 
-        if (sourceIdentity != null && targetIdentity != null && !sourceIdentity.Equals(targetIdentity))
+        if (sourceIdentity != null && targetIdentity != null && !_propertyAccessor.AreEqual(sourceIdentity, targetIdentity))
         {
             throw new InvalidOperationException(
                 $"Owned reference '{owner.GetType().Name}.{navigationProperty.Name}' cannot change identity from '{targetIdentity}' to '{sourceIdentity}'.");
@@ -314,7 +318,7 @@ public class GraphProcessor
         await processEntity(sourceOwned, existingOwned, nestedConfig, cancellationToken);
     }
 
-    private static void copyScalarProperties(
+    private void copyScalarProperties(
         object source,
         object target,
         IEntityType entityType,
@@ -345,19 +349,10 @@ public class GraphProcessor
                 continue;
             }
 
-            var sourceValue = propertyInfo != null
-                ? propertyInfo.GetValue(source)
-                : fieldInfo!.GetValue(source);
-            var targetValue = propertyInfo != null
-                ? propertyInfo.GetValue(target)
-                : fieldInfo!.GetValue(target);
+            var sourceValue = _propertyAccessor.GetValue(source, property);
+            var targetValue = _propertyAccessor.GetValue(target, property);
             if (!Equals(sourceValue, targetValue))
-            {
-                if (propertyInfo?.SetMethod != null)
-                    propertyInfo.SetValue(target, sourceValue);
-                else
-                    fieldInfo!.SetValue(target, sourceValue);
-            }
+                _propertyAccessor.SetValue(target, property, sourceValue);
         }
     }
 
@@ -371,12 +366,11 @@ public class GraphProcessor
         if (navigation == null || !navigation.IsOnDependent)
             return null;
 
-        var ownerEntry = _context.Entry(owner);
         var principalKeyValues = navigation.ForeignKey.Properties
-            .Select(property => ownerEntry.Property(property.Name).CurrentValue)
+            .Select(property => _propertyAccessor.GetValue(owner, property))
             .ToArray();
         var hasDefaultKey = principalKeyValues
-            .Select((value, index) => isDefaultKeyValue(value, navigation.ForeignKey.PrincipalKey.Properties[index].ClrType))
+            .Select((value, index) => EntityPropertyAccessor.IsDefaultValue(value, navigation.ForeignKey.PrincipalKey.Properties[index].ClrType))
             .Any(isDefault => isDefault);
         if (hasDefaultKey)
             return null;
@@ -418,14 +412,6 @@ public class GraphProcessor
         return await typedQuery.FirstOrDefaultAsync(
             Expression.Lambda<Func<TEntity, bool>>(predicate!, parameter),
             cancellationToken);
-    }
-
-    private static bool isDefaultKeyValue(object? value, Type type)
-    {
-        if (value == null) return true;
-
-        var valueType = Nullable.GetUnderlyingType(type) ?? type;
-        return valueType.IsValueType && Equals(value, Activator.CreateInstance(valueType));
     }
 
     private void removeOwnedEntity(object entity, IEntityGraphConfig? config)
@@ -536,14 +522,14 @@ public class GraphProcessor
         if (key == null)
             throw new InvalidOperationException($"Associated entity '{entity.GetType().Name}' has no primary key.");
 
-        var identity = getEntityIdentity(entity, key, out var hasDefaultKey);
+        var identity = _propertyAccessor.GetEntityIdentity(entity, key, out var hasDefaultKey);
         if (identity == null || hasDefaultKey)
             throw new InvalidOperationException(
                 $"Associated entity '{entity.GetType().Name}' must have a complete, non-default primary key.");
 
         var tracked = _context.ChangeTracker.Entries()
             .FirstOrDefault(entry => entry.Metadata.ClrType == entityType!.ClrType &&
-                identity.Equals(getEntityIdentity(entry.Entity, key, out var trackedHasDefaultKey)) &&
+                _propertyAccessor.AreEqual(identity, _propertyAccessor.GetEntityIdentity(entry.Entity, key, out var trackedHasDefaultKey)) &&
                 !trackedHasDefaultKey)?.Entity;
         if (tracked != null)
             return tracked;
@@ -585,7 +571,7 @@ public class GraphProcessor
             var targetMap = new Dictionary<EntityIdentity, object>(targetList.Count);
             foreach (var targetItem in targetList)
             {
-                var identity = getEntityIdentity(targetItem, key, out var hasDefaultKey);
+                var identity = _propertyAccessor.GetEntityIdentity(targetItem, key, out var hasDefaultKey);
                 if (identity != null && !hasDefaultKey)
                     targetMap.TryAdd(identity, targetItem);
             }
@@ -593,7 +579,7 @@ public class GraphProcessor
             var sourceIdentities = new HashSet<EntityIdentity>();
             foreach (var sourceItem in sourceList)
             {
-                var identity = getEntityIdentity(sourceItem, key, out var hasDefaultKey);
+                var identity = _propertyAccessor.GetEntityIdentity(sourceItem, key, out var hasDefaultKey);
                 if (identity != null && !hasDefaultKey && !sourceIdentities.Add(identity))
                 {
                     throw new InvalidOperationException(
@@ -671,9 +657,8 @@ public class GraphProcessor
         var navigation = ownerType?.FindNavigation(navigationProperty.Name);
         if (navigation == null || navigation.IsOnDependent) return;
 
-        var ownerEntry = _context.Entry(targetOwner);
         var principalValues = navigation.ForeignKey.PrincipalKey.Properties
-            .Select(property => ownerEntry.Property(property.Name).CurrentValue)
+            .Select(property => _propertyAccessor.GetValue(targetOwner, property))
             .ToArray();
 
         foreach (var entry in _context.ChangeTracker.Entries()
@@ -681,7 +666,7 @@ public class GraphProcessor
                          entry.State is EntityState.Unchanged or EntityState.Modified or EntityState.Deleted))
         {
             var belongsToOwner = navigation.ForeignKey.Properties
-                .Select((property, index) => Equals(entry.Property(property.Name).CurrentValue, principalValues[index]))
+                .Select((property, index) => Equals(_propertyAccessor.GetValue(entry.Entity, property), principalValues[index]))
                 .All(matches => matches);
 
             if (belongsToOwner && !targetItems.Contains(entry.Entity, ReferenceEqualityComparer.Instance))
@@ -745,7 +730,7 @@ public class GraphProcessor
         var key = entityType?.FindPrimaryKey();
         if (resolveIdentity && key != null)
         {
-            var identity = getEntityIdentity(entity, key, out var hasDefaultKey);
+            var identity = _propertyAccessor.GetEntityIdentity(entity, key, out var hasDefaultKey);
             if (identity != null && !hasDefaultKey)
             {
                 if (visited.TryGetValue(identity, out var existing))
@@ -762,7 +747,7 @@ public class GraphProcessor
                         var candidateKey = candidateType?.FindPrimaryKey();
                         return candidateType?.ClrType == entityType!.ClrType &&
                             candidateKey != null &&
-                            identity.Equals(getEntityIdentity(candidate, candidateKey, out var candidateHasDefaultKey)) &&
+                            _propertyAccessor.AreEqual(identity, _propertyAccessor.GetEntityIdentity(candidate, candidateKey, out var candidateHasDefaultKey)) &&
                             !candidateHasDefaultKey;
                     });
 
@@ -813,56 +798,6 @@ public class GraphProcessor
     {
         return _context.Model.FindEntityType(type)
             ?? _context.Model.GetEntityTypes().FirstOrDefault(entityType => entityType.ClrType.IsAssignableFrom(type));
-    }
-
-    private object? getPropertyValue(object entity, IProperty property)
-    {
-        return _context.Entry(entity).Property(property.Name).CurrentValue;
-    }
-
-    private EntityIdentity? getEntityIdentity(object entity, IKey key, out bool hasDefaultKey)
-    {
-        hasDefaultKey = false;
-        var values = new object?[key.Properties.Count];
-
-        for (var index = 0; index < key.Properties.Count; index++)
-        {
-            var property = key.Properties[index];
-            values[index] = getPropertyValue(entity, property);
-            var valueType = Nullable.GetUnderlyingType(property.ClrType) ?? property.ClrType;
-            if (values[index] == null || valueType.IsValueType && Equals(values[index], Activator.CreateInstance(valueType)))
-                hasDefaultKey = true;
-        }
-
-        return new EntityIdentity(key.DeclaringEntityType.ClrType, values);
-    }
-
-    private sealed class EntityIdentity : IEquatable<EntityIdentity>
-    {
-        private readonly object?[] _values;
-
-        public EntityIdentity(Type entityType, object?[] values)
-        {
-            EntityType = entityType;
-            _values = values;
-        }
-
-        private Type EntityType { get; }
-
-        public bool Equals(EntityIdentity? other)
-        {
-            return other != null && EntityType == other.EntityType &&
-                StructuralComparisons.StructuralEqualityComparer.Equals(_values, other._values);
-        }
-
-        public override bool Equals(object? obj) => obj is EntityIdentity other && Equals(other);
-
-        public override int GetHashCode()
-        {
-            return HashCode.Combine(EntityType, StructuralComparisons.StructuralEqualityComparer.GetHashCode(_values));
-        }
-
-        public override string ToString() => $"{EntityType.Name}({string.Join(", ", _values)})";
     }
 
     private void replaceInParents(object oldEntity, object newEntity, Stack<(object parent, PropertyInfo prop, object? container)> parents)

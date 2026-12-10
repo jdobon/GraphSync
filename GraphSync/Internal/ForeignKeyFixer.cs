@@ -8,10 +8,12 @@ namespace GraphSync.Internal;
 internal sealed class ForeignKeyFixer
 {
     private readonly DbContext _context;
+    private readonly EntityPropertyAccessor _propertyAccessor;
 
     internal ForeignKeyFixer(DbContext context)
     {
         _context = context;
+        _propertyAccessor = new EntityPropertyAccessor(context);
     }
 
     internal void RepairForeignKeys(object root)
@@ -55,26 +57,22 @@ internal sealed class ForeignKeyFixer
         var foreignKey = navigation.ForeignKey;
         var dependent = navigation.IsOnDependent ? owner : navValue;
         var principal = navigation.IsOnDependent ? navValue : owner;
-        var dependentEntry = _context.Entry(dependent);
-        var principalEntry = _context.Entry(principal);
-
         foreach (var (fkProp, pkProp) in foreignKey.Properties.Zip(foreignKey.PrincipalKey.Properties))
         {
-            var dependentProperty = dependentEntry.Property(fkProp.Name);
-            var principalProperty = principalEntry.Property(pkProp.Name);
-            var currentFkVal = dependentProperty.CurrentValue;
-            var principalKeyValue = principalProperty.CurrentValue;
+            var currentFkVal = _propertyAccessor.GetValue(dependent, fkProp);
+            var principalKeyValue = _propertyAccessor.GetValue(principal, pkProp);
 
-            var fkIsDefault = isDefaultValue(currentFkVal, fkProp.ClrType);
-            var principalKeyIsDefault = isDefaultValue(principalKeyValue, pkProp.ClrType);
+            var fkIsDefault = EntityPropertyAccessor.IsDefaultValue(currentFkVal, fkProp.ClrType);
+            var principalKeyIsDefault = EntityPropertyAccessor.IsDefaultValue(principalKeyValue, pkProp.ClrType);
 
             if (fkIsDefault && !principalKeyIsDefault)
             {
-                dependentProperty.CurrentValue = principalKeyValue;
+                _propertyAccessor.SetValue(dependent, fkProp, principalKeyValue);
             }
-            else if (!fkIsDefault && principalKeyIsDefault && pkProp.PropertyInfo?.CanWrite == true)
+            else if (!fkIsDefault && principalKeyIsDefault &&
+                (pkProp.IsShadowProperty() || pkProp.PropertyInfo?.CanWrite == true))
             {
-                principalProperty.CurrentValue = currentFkVal;
+                _propertyAccessor.SetValue(principal, pkProp, currentFkVal);
             }
             else if (!fkIsDefault && !principalKeyIsDefault && !Equals(currentFkVal, principalKeyValue))
             {
@@ -82,14 +80,6 @@ internal sealed class ForeignKeyFixer
                     $"Foreign key '{fkProp.Name}' value '{currentFkVal}' conflicts with principal key '{pkProp.Name}' value '{principalKeyValue}'.");
             }
         }
-    }
-
-    private static bool isDefaultValue(object? value, Type type)
-    {
-        if (value == null) return true;
-
-        var underlyingType = Nullable.GetUnderlyingType(type) ?? type;
-        return underlyingType.IsValueType && Equals(value, Activator.CreateInstance(underlyingType));
     }
 
 }

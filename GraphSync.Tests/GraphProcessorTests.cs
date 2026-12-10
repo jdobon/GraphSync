@@ -125,6 +125,27 @@ public sealed class GraphProcessorTests
     }
 
     [TestMethod]
+    public async Task SyncGraph_RepairsShadowAlternatePrincipalKeyFromForeignKey()
+    {
+        using var context = CreateContext();
+        var principal = new AlternateKeyPrincipal { AlternateKeyPrincipalId = 2, Name = "Referenced" };
+        var dependent = new AlternateKeyDependent
+        {
+            AlternateKeyDependentId = 6,
+            PrincipalCode = 42,
+            Reference = principal
+        };
+        var configure = (EntityGraphConfig<AlternateKeyDependent> config) => config
+            .Owned(entity => entity.Reference);
+
+        var result = await new GraphProcessor(context).SyncGraphAsync(dependent, configure);
+
+        Assert.AreSame(dependent, result);
+        Assert.AreEqual(42, context.Entry(principal).Property<int>("AlternateCode").CurrentValue);
+        Assert.AreEqual(EntityState.Added, context.Entry(principal).State);
+    }
+
+    [TestMethod]
     public async Task SyncGraph_NullOwnedReference_ResolvesShadowAlternatePrincipalKey()
     {
         using var context = CreateContext();
