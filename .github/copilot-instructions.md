@@ -54,6 +54,7 @@
 - Para `OwnedList`, una fuente `null` es no-op. Con una clave no sintetizada, reconciliar altas, modificaciones y bajas por identidad mediante metadatos de EF Core, también para claves sombra y compuestas; una lista vacía elimina los elementos existentes.
 - Admitir OwnedList con setter para arrays, `List<T>`, `HashSet<T>`, interfaces asignables a esos tipos o tipos concretos con constructor público vacío e `ICollection<T>`. Sin setter, exigir colección inicializada, mutable e `ICollection<T>`.
 - Solo usar reemplazo sin reconciliación por identidad cuando la clave de elementos sea inexistente o sintetizada.
+- Proteger normalización, sincronización, adjunción de asociaciones y eliminación frente a ciclos/referencias compartidas mediante seguimiento por referencia; al normalizar, sustituir entidades dentro de la colección original mutable.
 - `GraphProcessor.DeleteGraph` elimina recursivamente entidades navegadas como propiedad propia sin eliminar entidades asociadas.
 - No eliminar ni desconectar entidades asociadas que no estén incluidas en la operación solicitada.
 - Reconciliar listas propias por identidad; validar elementos nulos y claves duplicadas antes de modificar el contexto.

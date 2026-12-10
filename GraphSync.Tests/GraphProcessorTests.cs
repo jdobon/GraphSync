@@ -585,6 +585,75 @@ public sealed class GraphProcessorTests
     }
 
     [TestMethod]
+    public async Task SyncGraph_NormalizeReplacesAssociatedEntityInsideHashSet()
+    {
+        using var context = CreateContext();
+        var trackedItem = new HashCollectionItem { HashCollectionItemId = 41, Value = "tracked" };
+        context.Attach(trackedItem);
+        var disconnectedItem = new HashCollectionItem { HashCollectionItemId = 41, Value = "disconnected" };
+        var source = new CollectionSyncEntity { HashItems = [disconnectedItem] };
+        var configure = (EntityGraphConfig<CollectionSyncEntity> config) => config
+            .AssociatedList(entity => entity.HashItems);
+
+        var result = await new GraphProcessor(context).SyncGraphAsync(source, configure);
+
+        Assert.AreSame(source, result);
+        Assert.AreEqual(1, result.HashItems.Count);
+        Assert.AreSame(trackedItem, result.HashItems.Single());
+    }
+
+    [TestMethod]
+    public async Task SyncGraph_CyclicOwnedReferencesAreProcessedOncePerActivePath()
+    {
+        var databaseName = CreateDatabaseName();
+        using (var seed = CreateContext(databaseName))
+        {
+            var first = new CycleSyncNode { CycleSyncNodeId = 1, Name = "First original", NextId = 2 };
+            var second = new CycleSyncNode { CycleSyncNodeId = 2, Name = "Second original", NextId = 1 };
+            first.Next = second;
+            second.Next = first;
+            seed.CycleSyncNodes.Add(first);
+            seed.SaveChanges();
+        }
+
+        using var context = CreateContext(databaseName);
+        var sourceFirst = new CycleSyncNode { CycleSyncNodeId = 1, Name = "First updated", NextId = 2 };
+        var sourceSecond = new CycleSyncNode { CycleSyncNodeId = 2, Name = "Second updated", NextId = 1 };
+        sourceFirst.Next = sourceSecond;
+        sourceSecond.Next = sourceFirst;
+        var configure = (EntityGraphConfig<CycleSyncNode> config) => config
+            .Owned(node => node.Next, next => next.Owned(node => node.Next));
+
+        var result = await new GraphProcessor(context).SyncGraphAsync(sourceFirst, configure);
+
+        Assert.AreEqual("First updated", result.Name);
+        Assert.AreSame(result, result.Next!.Next);
+        Assert.AreEqual("Second updated", result.Next.Name);
+        Assert.AreEqual(EntityState.Modified, context.Entry(result).State);
+        Assert.AreEqual(EntityState.Modified, context.Entry(result.Next).State);
+    }
+
+    [TestMethod]
+    public async Task SyncGraph_CyclicGraphWithDefaultKeysIsAddedOncePerReference()
+    {
+        using var context = CreateContext();
+        var first = new CycleSyncNode { Name = "First" };
+        var second = new CycleSyncNode { Name = "Second" };
+        first.Next = second;
+        second.Next = first;
+        var configure = (EntityGraphConfig<CycleSyncNode> config) => config
+            .Owned(node => node.Next, next => next.Owned(node => node.Next));
+
+        var result = await new GraphProcessor(context).SyncGraphAsync(first, configure);
+
+        Assert.AreSame(first, result);
+        Assert.AreSame(first, result.Next!.Next);
+        Assert.AreEqual(2, context.ChangeTracker.Entries<CycleSyncNode>().Count());
+        Assert.IsTrue(context.ChangeTracker.Entries<CycleSyncNode>()
+            .All(entry => entry.State == EntityState.Added));
+    }
+
+    [TestMethod]
     public async Task SyncGraph_WithoutGraphConfiguration_UpdatesMappedScalars()
     {
         using var context = CreateContext();
@@ -941,6 +1010,7 @@ internal sealed class GraphProcessorTestDbContext(DbContextOptions<GraphProcesso
     public DbSet<CollectionSyncEntity> CollectionSyncEntities => Set<CollectionSyncEntity>();
     public DbSet<HashCollectionItem> HashCollectionItems => Set<HashCollectionItem>();
     public DbSet<ReadOnlyCollectionItem> ReadOnlyCollectionItems => Set<ReadOnlyCollectionItem>();
+    public DbSet<CycleSyncNode> CycleSyncNodes => Set<CycleSyncNode>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -1033,7 +1103,22 @@ internal sealed class GraphProcessorTestDbContext(DbContextOptions<GraphProcesso
         });
         modelBuilder.Entity<HashCollectionItem>().HasKey(item => item.HashCollectionItemId);
         modelBuilder.Entity<ReadOnlyCollectionItem>().HasKey(item => item.ReadOnlyCollectionItemId);
+        modelBuilder.Entity<CycleSyncNode>(builder =>
+        {
+            builder.HasKey(node => node.CycleSyncNodeId);
+            builder.HasOne(node => node.Next)
+                .WithMany()
+                .HasForeignKey(node => node.NextId);
+        });
     }
+}
+
+internal sealed class CycleSyncNode
+{
+    public int CycleSyncNodeId { get; set; }
+    public int NextId { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public CycleSyncNode? Next { get; set; }
 }
 
 internal sealed class CollectionSyncEntity

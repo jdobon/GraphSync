@@ -66,6 +66,8 @@ Una configuración por llamada prevalece sobre el registro estático para esa op
 
 Una entidad se considera nueva para la búsqueda cuando su clave primaria completa tiene valores predeterminados. Las claves compuestas deben contener todas las propiedades con valores distintos de su valor predeterminado. El helper interno `EntityPropertyAccessor` centraliza lectura/escritura basada en `IProperty`, obtención y comparación estructural de identidades, y detección de claves predeterminadas. Usa `EntityEntry.Property`, por lo que incluye propiedades sombra; los predicados de búsqueda usan `EF.Property` para admitirlas también.
 
+Los recorridos de normalización y sincronización también controlan las referencias ya visitadas o activas, para no volver a recorrer la misma instancia en grafos cíclicos o compartidos, incluso cuando sus claves aún son predeterminadas. Al normalizar colecciones, la sustitución de una instancia por la entidad canónica se aplica a la colección original; una colección no indexada debe ser mutable para permitir esa sustitución.
+
 ## Reconcilación
 
 ### Propiedades escalares
