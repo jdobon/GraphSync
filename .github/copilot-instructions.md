@@ -52,6 +52,7 @@
 - Para una referencia `Owned` informada, sincronizar su contenido: actualizar el destino si coincide la identidad o agregarlo si no hay destino; si la identidad difiere de una referencia existente, lanzar `InvalidOperationException`.
 - Para una referencia `Owned` nula durante la actualización de una raíz existente, conservar/restablecer la relación si la FK permite recuperar una entidad existente, sin sincronizar contenido desde la navegación ausente. Si la FK está vacía o no resuelve a una entidad existente, eliminar la relación y marcar el dependiente propio anterior para eliminación.
 - Para `OwnedList`, una fuente `null` es no-op. Con una clave no sintetizada, reconciliar altas, modificaciones y bajas por identidad mediante metadatos de EF Core, también para claves sombra y compuestas; una lista vacía elimina los elementos existentes.
+- Admitir OwnedList con setter para arrays, `List<T>`, `HashSet<T>`, interfaces asignables a esos tipos o tipos concretos con constructor público vacío e `ICollection<T>`. Sin setter, exigir colección inicializada, mutable e `ICollection<T>`.
 - Solo usar reemplazo sin reconciliación por identidad cuando la clave de elementos sea inexistente o sintetizada.
 - `GraphProcessor.DeleteGraph` elimina recursivamente entidades navegadas como propiedad propia sin eliminar entidades asociadas.
 - No eliminar ni desconectar entidades asociadas que no estén incluidas en la operación solicitada.

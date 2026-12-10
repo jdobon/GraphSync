@@ -532,6 +532,59 @@ public sealed class GraphProcessorTests
         Assert.AreEqual(2, context.ChangeTracker.Entries<Precio>().Count(entry => entry.State == EntityState.Deleted));
     }
     [TestMethod]
+    public async Task SyncGraph_ReconcilesHashSetAndReadOnlyICollectionOwnedLists()
+    {
+        using var context = CreateContext();
+        var existing = new CollectionSyncEntity
+        {
+            CollectionSyncEntityId = 1,
+            HashItems = [
+                new HashCollectionItem { HashCollectionItemId = 11, Value = "original" },
+                new HashCollectionItem { HashCollectionItemId = 12, Value = "removed" }
+            ],
+            ReadOnlyItems = {
+                new ReadOnlyCollectionItem { ReadOnlyCollectionItemId = 21, Value = "keep" },
+                new ReadOnlyCollectionItem { ReadOnlyCollectionItemId = 22, Value = "remove" }
+            }
+        };
+        context.CollectionSyncEntities.Add(existing);
+        context.SaveChanges();
+        var readOnlyCollection = existing.ReadOnlyItems;
+
+        var source = new CollectionSyncEntity
+        {
+            CollectionSyncEntityId = 1,
+            HashItems = [
+                new HashCollectionItem { HashCollectionItemId = 11, Value = "updated" },
+                new HashCollectionItem { HashCollectionItemId = 13, Value = "added" }
+            ],
+            ReadOnlyItems = {
+                new ReadOnlyCollectionItem { ReadOnlyCollectionItemId = 21, Value = "updated" },
+                new ReadOnlyCollectionItem { ReadOnlyCollectionItemId = 23, Value = "added" }
+            }
+        };
+        var configure = (EntityGraphConfig<CollectionSyncEntity> config) => config
+            .OwnedList(entity => entity.HashItems)
+            .OwnedList(entity => entity.ReadOnlyItems);
+
+        var result = await new GraphProcessor(context).SyncGraphAsync(source, configure);
+
+        Assert.AreSame(existing, result);
+        Assert.IsInstanceOfType<HashSet<HashCollectionItem>>(result.HashItems);
+        Assert.AreEqual(2, result.HashItems.Count);
+        Assert.AreEqual("updated", result.HashItems.Single(item => item.HashCollectionItemId == 11).Value);
+        Assert.AreEqual("added", result.HashItems.Single(item => item.HashCollectionItemId == 13).Value);
+        Assert.AreSame(readOnlyCollection, result.ReadOnlyItems);
+        Assert.AreEqual(2, result.ReadOnlyItems.Count);
+        Assert.AreEqual("updated", result.ReadOnlyItems.Single(item => item.ReadOnlyCollectionItemId == 21).Value);
+        Assert.AreEqual("added", result.ReadOnlyItems.Single(item => item.ReadOnlyCollectionItemId == 23).Value);
+        Assert.AreEqual(EntityState.Deleted, context.ChangeTracker.Entries<HashCollectionItem>()
+            .Single(entry => entry.Entity.HashCollectionItemId == 12).State);
+        Assert.AreEqual(EntityState.Deleted, context.ChangeTracker.Entries<ReadOnlyCollectionItem>()
+            .Single(entry => entry.Entity.ReadOnlyCollectionItemId == 22).State);
+    }
+
+    [TestMethod]
     public async Task SyncGraph_WithoutGraphConfiguration_UpdatesMappedScalars()
     {
         using var context = CreateContext();
@@ -885,6 +938,9 @@ internal sealed class GraphProcessorTestDbContext(DbContextOptions<GraphProcesso
     public DbSet<ShadowKeySyncItem> ShadowKeySyncItems => Set<ShadowKeySyncItem>();
     public DbSet<AlternateKeyDependent> AlternateKeyDependents => Set<AlternateKeyDependent>();
     public DbSet<AlternateKeyPrincipal> AlternateKeyPrincipals => Set<AlternateKeyPrincipal>();
+    public DbSet<CollectionSyncEntity> CollectionSyncEntities => Set<CollectionSyncEntity>();
+    public DbSet<HashCollectionItem> HashCollectionItems => Set<HashCollectionItem>();
+    public DbSet<ReadOnlyCollectionItem> ReadOnlyCollectionItems => Set<ReadOnlyCollectionItem>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -965,7 +1021,40 @@ internal sealed class GraphProcessorTestDbContext(DbContextOptions<GraphProcesso
                 .HasForeignKey(entity => entity.PrincipalCode)
                 .HasPrincipalKey("AlternateCode");
         });
+        modelBuilder.Entity<CollectionSyncEntity>(builder =>
+        {
+            builder.HasKey(entity => entity.CollectionSyncEntityId);
+            builder.HasMany(entity => entity.HashItems)
+                .WithOne()
+                .HasForeignKey(item => item.CollectionSyncEntityId);
+            builder.HasMany(entity => entity.ReadOnlyItems)
+                .WithOne()
+                .HasForeignKey(item => item.CollectionSyncEntityId);
+        });
+        modelBuilder.Entity<HashCollectionItem>().HasKey(item => item.HashCollectionItemId);
+        modelBuilder.Entity<ReadOnlyCollectionItem>().HasKey(item => item.ReadOnlyCollectionItemId);
     }
+}
+
+internal sealed class CollectionSyncEntity
+{
+    public int CollectionSyncEntityId { get; set; }
+    public HashSet<HashCollectionItem> HashItems { get; set; } = [];
+    public ICollection<ReadOnlyCollectionItem> ReadOnlyItems { get; } = new List<ReadOnlyCollectionItem>();
+}
+
+internal sealed class HashCollectionItem
+{
+    public int HashCollectionItemId { get; set; }
+    public int CollectionSyncEntityId { get; set; }
+    public string Value { get; set; } = string.Empty;
+}
+
+internal sealed class ReadOnlyCollectionItem
+{
+    public int ReadOnlyCollectionItemId { get; set; }
+    public int CollectionSyncEntityId { get; set; }
+    public string Value { get; set; } = string.Empty;
 }
 
 internal sealed class AlternateKeyDependent

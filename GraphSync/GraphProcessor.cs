@@ -609,44 +609,96 @@ public class GraphProcessor
                 removeOwnedEntity(item, config);
         }
 
-        var listType = typeof(List<>).MakeGenericType(itemType);
-        var typedList = (IList)Activator.CreateInstance(listType)!;
-        foreach (var item in newList)
-            typedList.Add(item);
-
-        object replacement;
-        if (prop.PropertyType.IsArray)
-        {
-            var array = Array.CreateInstance(itemType, newList.Count);
-            for (var index = 0; index < newList.Count; index++)
-                array.SetValue(newList[index], index);
-            replacement = array;
-        }
-        else if (prop.PropertyType.IsAssignableFrom(listType))
-        {
-            replacement = typedList;
-        }
-        else
-        {
-            throw new InvalidOperationException(
-                $"Owned collection '{targetOwner.GetType().Name}.{prop.Name}' must accept List<{itemType.Name}> or an array.");
-        }
-
         if (prop.CanWrite)
         {
+            var replacement = createOwnedCollection(prop.PropertyType, itemType, newList);
             prop.SetValue(targetOwner, replacement);
         }
-        else if (prop.GetValue(targetOwner) is IList existingCollection && replacement is IList replacementCollection)
+        else if (prop.GetValue(targetOwner) is { } existingCollection)
         {
-            existingCollection.Clear();
-            foreach (var item in replacementCollection)
-                existingCollection.Add(item);
+            replaceCollectionContents(existingCollection, itemType, newList, targetOwner, prop);
         }
         else
         {
             throw new InvalidOperationException(
-                $"Owned collection '{targetOwner.GetType().Name}.{prop.Name}' cannot be replaced.");
+                $"Owned collection '{targetOwner.GetType().Name}.{prop.Name}' has no setter and no initialized collection.");
         }
+    }
+
+    private static object createOwnedCollection(Type propertyType, Type itemType, List<object> items)
+    {
+        if (propertyType.IsArray)
+        {
+            var array = Array.CreateInstance(itemType, items.Count);
+            for (var index = 0; index < items.Count; index++)
+                array.SetValue(items[index], index);
+            return array;
+        }
+
+        var listType = typeof(List<>).MakeGenericType(itemType);
+        if (propertyType.IsAssignableFrom(listType))
+            return createCollection(listType, itemType, items);
+
+        var hashSetType = typeof(HashSet<>).MakeGenericType(itemType);
+        if (propertyType.IsAssignableFrom(hashSetType))
+            return createCollection(hashSetType, itemType, items);
+
+        if (!propertyType.IsInterface && !propertyType.IsAbstract &&
+            propertyType.GetConstructor(Type.EmptyTypes) != null &&
+            getCollectionInterface(propertyType, itemType) != null)
+        {
+            return createCollection(propertyType, itemType, items);
+        }
+
+        throw new InvalidOperationException(
+            $"Owned collection '{propertyType.Name}' must support List<{itemType.Name}>, HashSet<{itemType.Name}>, arrays, or a constructible ICollection<{itemType.Name}>.");
+    }
+
+    private static object createCollection(Type collectionType, Type itemType, List<object> items)
+    {
+        var collection = Activator.CreateInstance(collectionType)
+            ?? throw new InvalidOperationException($"Cannot create owned collection '{collectionType.Name}'.");
+        addCollectionItems(collection, itemType, items);
+        return collection;
+    }
+
+    private static void replaceCollectionContents(
+        object collection,
+        Type itemType,
+        List<object> items,
+        object owner,
+        PropertyInfo property)
+    {
+        var collectionInterface = getCollectionInterface(collection.GetType(), itemType);
+        if (collectionInterface == null)
+        {
+            throw new InvalidOperationException(
+                $"Owned collection '{owner.GetType().Name}.{property.Name}' without a setter must implement ICollection<{itemType.Name}>.");
+        }
+
+        if ((bool)collectionInterface.GetProperty(nameof(ICollection<object>.IsReadOnly))!.GetValue(collection)!)
+        {
+            throw new InvalidOperationException(
+                $"Owned collection '{owner.GetType().Name}.{property.Name}' without a setter must be mutable.");
+        }
+
+        collectionInterface.GetMethod(nameof(ICollection<object>.Clear))!.Invoke(collection, null);
+        addCollectionItems(collection, itemType, items);
+    }
+
+    private static void addCollectionItems(object collection, Type itemType, List<object> items)
+    {
+        var collectionInterface = getCollectionInterface(collection.GetType(), itemType)
+            ?? throw new InvalidOperationException($"Owned collection '{collection.GetType().Name}' must implement ICollection<{itemType.Name}>.");
+        var addMethod = collectionInterface.GetMethod(nameof(ICollection<object>.Add))!;
+        foreach (var item in items)
+            addMethod.Invoke(collection, [item]);
+    }
+
+    private static Type? getCollectionInterface(Type type, Type itemType)
+    {
+        var collectionType = typeof(ICollection<>).MakeGenericType(itemType);
+        return collectionType.IsAssignableFrom(type) ? collectionType : null;
     }
 
     private void addTrackedOwnedItems(object targetOwner, PropertyInfo navigationProperty, IEntityType? itemEntityType, List<object> targetItems)

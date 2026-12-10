@@ -88,8 +88,10 @@ Esta reconciliación se aplica cuando se encontró la entidad raíz existente qu
 
 - Si la colección fuente es `null`, no se procesa ni reemplaza la colección destino; los elementos existentes permanecen intactos.
 - Si la entidad tiene una clave primaria CLR, sombra o compuesta, una colección fuente vacía elimina los elementos destino y una colección con valores actualiza los elementos con identidad coincidente, agrega los nuevos y marca para eliminación los omitidos. Las identidades se leen mediante los metadatos de seguimiento de EF Core.
+- Con setter, se admiten arrays, `List<T>`, `HashSet<T>`, interfaces que acepten una de esas implementaciones (`ICollection<T>`, `IList<T>`, `IEnumerable<T>` e `ISet<T>`) y tipos concretos con constructor público sin parámetros que implementen `ICollection<T>`.
+- Sin setter, la propiedad debe devolver una colección inicializada, mutable y que implemente `ICollection<T>`; el procesador la reconcilia llamando a `Clear` y `Add`. Colecciones de solo lectura y colecciones sin setter que no implementen `ICollection<T>` no están soportadas.
 
-Si la clave es inexistente o sintetizada se usa la ruta alternativa: una colección fuente no nula reemplaza la colección destino sin emparejar ni marcar explícitamente los elementos omitidos. Una colección fuente `null` es no-op en ambas rutas.
+Si la clave es inexistente o sintetizada se usa la ruta alternativa de reemplazo, respetando los mismos requisitos de tipo de colección. Una colección fuente `null` es no-op en ambas rutas.
 
 La validación rechaza:
 
