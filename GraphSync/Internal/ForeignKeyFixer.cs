@@ -3,37 +3,45 @@ using Microsoft.EntityFrameworkCore.Metadata;
 
 using System.Collections;
 
+using GraphSync.Configuration;
+
 namespace GraphSync.Internal;
 
 internal sealed class ForeignKeyFixer
 {
-    private readonly DbContext _context;
+    private readonly GraphOperationContext _operation;
     private readonly EntityPropertyAccessor _propertyAccessor;
 
-    internal ForeignKeyFixer(DbContext context)
+    internal ForeignKeyFixer(GraphOperationContext operation)
     {
-        _context = context;
-        _propertyAccessor = new EntityPropertyAccessor(context);
+        _operation = operation;
+        _propertyAccessor = new EntityPropertyAccessor(operation.DbContext);
     }
 
     internal void RepairForeignKeys(object root)
     {
-        var visited = new HashSet<object>(ReferenceEqualityComparer.Instance);
-        repairRecursive(root, visited);
+        repairRecursive(root, _operation.Configuration, _operation.Configuration != null);
     }
 
-    private void repairRecursive(object? entity, HashSet<object> visited)
+    private void repairRecursive(object? entity, IEntityGraphConfig? config, bool configurationScoped)
     {
-        if (entity == null || !visited.Add(entity)) return;
+        _operation.CancellationToken.ThrowIfCancellationRequested();
+        if (entity == null || !_operation.ForeignKeyVisitedEntities.Add(entity)) return;
+        if (configurationScoped && config == null) return;
 
-        var entityType = _context.Model.FindEntityType(entity.GetType())
-            ?? _context.Model.GetEntityTypes().FirstOrDefault(candidate => candidate.ClrType.IsAssignableFrom(entity.GetType()));
+        var entityType = _operation.DbContext.Model.FindEntityType(entity.GetType())
+            ?? _operation.DbContext.Model.GetEntityTypes().FirstOrDefault(candidate => candidate.ClrType.IsAssignableFrom(entity.GetType()));
         if (entityType == null) return;
 
         foreach (var navigation in entityType.GetNavigations())
         {
-            var navValue = navigation.PropertyInfo?.GetValue(entity);
+            var property = navigation.PropertyInfo;
+            if (config != null && (property == null || config.GetNavigationType(property) == EntityNavigationType.None))
+                continue;
+
+            var navValue = property?.GetValue(entity);
             if (navValue == null) continue;
+            var nestedConfig = property == null ? null : config?.GetNestedConfig(property);
 
             if (navigation.IsCollection)
             {
@@ -41,13 +49,13 @@ internal sealed class ForeignKeyFixer
                 {
                     if (item == null) continue;
                     repairForeignKeyForNavigation(entity, item, navigation);
-                    repairRecursive(item, visited);
+                    repairRecursive(item, nestedConfig, configurationScoped);
                 }
             }
             else
             {
                 repairForeignKeyForNavigation(entity, navValue, navigation);
-                repairRecursive(navValue, visited);
+                repairRecursive(navValue, nestedConfig, configurationScoped);
             }
         }
     }

@@ -40,7 +40,7 @@ var config = (EntityGraphConfig<Articulo> c) => c
 var resultado = await processor.SyncGraphAsync(articulo, config);
 ```
 
-Una configuración por llamada prevalece sobre el registro estático para esa operación y se convierte en una instantánea inmutable antes de utilizarse.
+Una configuración por llamada prevalece sobre el registro estático para esa operación y se convierte en una instantánea inmutable antes de utilizarse. Cada llamada a `SyncGraphAsync` o `DeleteGraphAsync` crea un `GraphOperationContext` interno y de vida limitada a esa llamada. Agrupa el contexto EF, la configuración, el token de cancelación y los mapas/conjuntos temporales para normalización, entidades visitadas y protección contra ciclos; no reemplaza ni expone el `DbContext`.
 
 ## Tipos de navegación
 
@@ -102,7 +102,7 @@ La validación rechaza:
 
 ## `ForeignKeyFixer`
 
-Recorre las navegaciones EF Core del grafo y sincroniza pares clave foránea/clave principal:
+Sincroniza pares clave foránea/clave principal durante `SyncGraphAsync`. Si la operación tiene configuración, recorre solo las navegaciones declaradas en ella, incluyendo las configuraciones anidadas; sin configuración explícita, conserva el recorrido de todas las navegaciones EF Core públicas del grafo. Comparte el `GraphOperationContext` de la operación para usar el mismo alcance, token y conjunto de referencias visitadas.
 
 - Si el valor de clave foránea está vacío y la clave principal tiene valor, asigna la clave principal a la dependiente.
 - Si la clave principal está vacía y la clave foránea tiene valor, asigna la clave foránea a la principal.

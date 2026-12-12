@@ -34,6 +34,7 @@ public class GraphProcessor
         if (entity == null) return;
 
         var config = resolveConfig(configure);
+        var operation = new GraphOperationContext(_context, config, cancellationToken);
         var entityType = _context.Model.FindEntityType(typeof(T))
             ?? throw new InvalidOperationException($"Cannot determine entity type for {typeof(T).Name}.");
         var key = entityType.FindPrimaryKey()
@@ -53,16 +54,17 @@ public class GraphProcessor
             var query = IncludeHelper.ApplyIncludes(_context.Set<T>().AsTracking().AsQueryable(), includeTree);
             target = await query.FirstOrDefaultAsync(
                 buildKeyPredicate<T>(key, key.Properties.Select(property => _propertyAccessor.GetValue(entity, property)).ToArray()),
-                cancellationToken);
+                operation.CancellationToken);
         }
 
         if (target != null)
-            processDeleteEntity(target, config, new HashSet<object>(ReferenceEqualityComparer.Instance));
+            processDeleteEntity(target, config, operation);
     }
 
-    private void processDeleteEntity(object entity, IEntityGraphConfig? config, HashSet<object> visited)
+    private void processDeleteEntity(object entity, IEntityGraphConfig? config, GraphOperationContext operation)
     {
-        if (!visited.Add(entity)) return;
+        operation.CancellationToken.ThrowIfCancellationRequested();
+        if (!operation.VisitedEntities.Add(entity)) return;
 
         if (config != null)
         {
@@ -77,13 +79,13 @@ public class GraphProcessor
                 var nestedConfig = config.GetNestedConfig(prop);
                 if (navType == EntityNavigationType.Owned)
                 {
-                    processDeleteEntity(value, nestedConfig, visited);
+                    processDeleteEntity(value, nestedConfig, operation);
                 }
                 else
                 {
                     foreach (var item in (IEnumerable)value)
                         if (item != null)
-                            processDeleteEntity(item, nestedConfig, visited);
+                            processDeleteEntity(item, nestedConfig, operation);
                 }
             }
         }
@@ -99,11 +101,13 @@ public class GraphProcessor
         CancellationToken cancellationToken = default) where T : class
     {
         ArgumentNullException.ThrowIfNull(source);
+        cancellationToken.ThrowIfCancellationRequested();
 
         var config = resolveConfig(configure);
-        normalize(source, config);
-        new ForeignKeyFixer(_context).RepairForeignKeys(source);
-        validateOwnedLists(source, config, new HashSet<object>(ReferenceEqualityComparer.Instance));
+        var operation = new GraphOperationContext(_context, config, cancellationToken);
+        normalize(source, operation);
+        new ForeignKeyFixer(operation).RepairForeignKeys(source);
+        validateOwnedLists(source, config, operation);
 
         var includeTree = IncludeHelper.BuildIncludeTree(typeof(T), config);
         var query = IncludeHelper.ApplyIncludes(_context.Set<T>().AsTracking().AsQueryable(), includeTree);
@@ -118,12 +122,12 @@ public class GraphProcessor
             ? null
             : await query.FirstOrDefaultAsync(
                 buildKeyPredicate<T>(key, key.Properties.Select(property => _propertyAccessor.GetValue(source, property)).ToArray()),
-                cancellationToken);
+                operation.CancellationToken);
 
-        normalize(source, config);
+        normalize(source, operation);
 
         if (config != null)
-            attachAssociatedEntities(source, config);
+            attachAssociatedEntities(source, config, operation);
 
         if (target == null)
         {
@@ -133,7 +137,7 @@ public class GraphProcessor
 
         if (config != null)
         {
-            await processEntity(source, target, config, cancellationToken);
+            await processEntity(source, target, config, operation);
             return target;
         }
 
@@ -174,9 +178,10 @@ public class GraphProcessor
     }
 
 
-    private void validateOwnedLists(object entity, IEntityGraphConfig? config, HashSet<object> visited)
+    private void validateOwnedLists(object entity, IEntityGraphConfig? config, GraphOperationContext operation)
     {
-        if (config == null || !visited.Add(entity)) return;
+        operation.CancellationToken.ThrowIfCancellationRequested();
+        if (config == null || !operation.ValidatedEntities.Add(entity)) return;
 
         foreach (var prop in getCachedProperties(entity.GetType()))
         {
@@ -189,7 +194,7 @@ public class GraphProcessor
             var nestedConfig = config.GetNestedConfig(prop);
             if (navigationType == EntityNavigationType.Owned)
             {
-                validateOwnedLists(value, nestedConfig, visited);
+                validateOwnedLists(value, nestedConfig, operation);
             }
             else if (navigationType == EntityNavigationType.OwnedList)
             {
@@ -211,7 +216,7 @@ public class GraphProcessor
                         }
                     }
 
-                    validateOwnedLists(item, nestedConfig, visited);
+                    validateOwnedLists(item, nestedConfig, operation);
                 }
             }
         }
@@ -221,29 +226,26 @@ public class GraphProcessor
         object source,
         object target,
         IEntityGraphConfig config,
-        CancellationToken cancellationToken,
-        HashSet<object>? activeSources = null)
+        GraphOperationContext operation)
     {
-        activeSources ??= new HashSet<object>(ReferenceEqualityComparer.Instance);
-        if (!activeSources.Add(source)) return Task.CompletedTask;
+        if (!operation.ActiveEntities.Add(source)) return Task.CompletedTask;
 
-        return processEntityWithCycleGuard(source, target, config, cancellationToken, activeSources);
+        return processEntityWithCycleGuard(source, target, config, operation);
     }
 
     private async Task processEntityWithCycleGuard(
         object source,
         object target,
         IEntityGraphConfig config,
-        CancellationToken cancellationToken,
-        HashSet<object> activeSources)
+        GraphOperationContext operation)
     {
         try
         {
-            await processEntityCore(source, target, config, cancellationToken, activeSources);
+            await processEntityCore(source, target, config, operation);
         }
         finally
         {
-            activeSources.Remove(source);
+            operation.ActiveEntities.Remove(source);
         }
     }
 
@@ -251,9 +253,9 @@ public class GraphProcessor
         object source,
         object target,
         IEntityGraphConfig config,
-        CancellationToken cancellationToken,
-        HashSet<object> activeSources)
+        GraphOperationContext operation)
     {
+        operation.CancellationToken.ThrowIfCancellationRequested();
         if (source == null || target == null) return;
 
         var type = source.GetType();
@@ -278,28 +280,28 @@ public class GraphProcessor
                 case EntityNavigationType.Owned:
                     if (sourceVal == null)
                     {
-                        var referencedOwned = await findOwnedPrincipalByForeignKey(source, prop, cancellationToken);
+                        var referencedOwned = await findOwnedPrincipalByForeignKey(source, prop, operation);
                         if (referencedOwned != null)
                         {
                             prop.SetValue(target, referencedOwned);
                             if (targetVal != null && !ReferenceEquals(targetVal, referencedOwned))
-                                removeOwnedEntity(targetVal, nestedConfig);
+                                removeOwnedEntity(targetVal, nestedConfig, operation);
                         }
                         else
                         {
                             prop.SetValue(target, null);
                             if (targetVal != null)
-                                removeOwnedEntity(targetVal, nestedConfig);
+                                removeOwnedEntity(targetVal, nestedConfig, operation);
                         }
                     }
                     else
                     {
-                        await syncOwnedReference(target, prop, sourceVal, targetVal, nestedConfig!, cancellationToken, activeSources);
+                        await syncOwnedReference(target, prop, sourceVal, targetVal, nestedConfig!, operation);
                     }
                     break;
 
                 case EntityNavigationType.OwnedList:
-                    await syncOwnedList(target, prop, sourceVal, targetVal, nestedConfig!, cancellationToken, activeSources);
+                    await syncOwnedList(target, prop, sourceVal, targetVal, nestedConfig!, operation);
                     break;
 
                 case EntityNavigationType.Associated:
@@ -315,10 +317,9 @@ public class GraphProcessor
         object sourceOwned,
         object? targetOwned,
         IEntityGraphConfig nestedConfig,
-        CancellationToken cancellationToken,
-        HashSet<object> activeSources)
+        GraphOperationContext operation)
     {
-        var existingOwned = targetOwned ?? await findOwnedPrincipalByForeignKey(owner, navigationProperty, cancellationToken);
+        var existingOwned = targetOwned ?? await findOwnedPrincipalByForeignKey(owner, navigationProperty, operation);
         var ownedType = findEntityType(sourceOwned.GetType());
         var ownedKey = ownedType?.FindPrimaryKey();
         var sourceHasDefaultKey = false;
@@ -332,11 +333,11 @@ public class GraphProcessor
 
         if (existingOwned == null || sourceIsNew)
         {
-            attachAssociatedEntities(sourceOwned, nestedConfig);
+            attachAssociatedEntities(sourceOwned, nestedConfig, operation);
             _context.Add(sourceOwned);
             navigationProperty.SetValue(owner, sourceOwned);
             if (existingOwned != null && !ReferenceEquals(existingOwned, sourceOwned))
-                removeOwnedEntity(existingOwned, nestedConfig);
+                removeOwnedEntity(existingOwned, nestedConfig, operation);
             return;
         }
 
@@ -347,7 +348,7 @@ public class GraphProcessor
         }
 
         navigationProperty.SetValue(owner, existingOwned);
-        await processEntity(sourceOwned, existingOwned, nestedConfig, cancellationToken, activeSources);
+        await processEntity(sourceOwned, existingOwned, nestedConfig, operation);
     }
 
     private void copyScalarProperties(
@@ -391,7 +392,7 @@ public class GraphProcessor
     private async Task<object?> findOwnedPrincipalByForeignKey(
         object owner,
         PropertyInfo navigationProperty,
-        CancellationToken cancellationToken)
+        GraphOperationContext operation)
     {
         var ownerType = findEntityType(owner.GetType());
         var navigation = ownerType?.FindNavigation(navigationProperty.Name);
@@ -413,7 +414,7 @@ public class GraphProcessor
             .MakeGenericMethod(navigation.TargetEntityType.ClrType);
         var queryTask = (Task<object?>)queryMethod.Invoke(
             this,
-            [principalKey.Properties, principalKeyValues, cancellationToken])!;
+            [principalKey.Properties, principalKeyValues, operation.CancellationToken])!;
         return await queryTask;
     }
 
@@ -446,14 +447,10 @@ public class GraphProcessor
             cancellationToken);
     }
 
-    private void removeOwnedEntity(object entity, IEntityGraphConfig? config)
+    private void removeOwnedEntity(object entity, IEntityGraphConfig? config, GraphOperationContext operation)
     {
-        removeOwnedEntity(entity, config, new HashSet<object>(ReferenceEqualityComparer.Instance));
-    }
-
-    private void removeOwnedEntity(object entity, IEntityGraphConfig? config, HashSet<object> visited)
-    {
-        if (!visited.Add(entity)) return;
+        operation.CancellationToken.ThrowIfCancellationRequested();
+        if (!operation.RemovedEntities.Add(entity)) return;
 
         if (config != null)
         {
@@ -466,13 +463,13 @@ public class GraphProcessor
                 var nestedConfig = config.GetNestedConfig(prop);
                 if (navigationType == EntityNavigationType.Owned)
                 {
-                    removeOwnedEntity(value, nestedConfig, visited);
+                    removeOwnedEntity(value, nestedConfig, operation);
                 }
                 else if (navigationType == EntityNavigationType.OwnedList)
                 {
                     foreach (var item in (IEnumerable)value)
                         if (item != null)
-                            removeOwnedEntity(item, nestedConfig, visited);
+                            removeOwnedEntity(item, nestedConfig, operation);
                 }
             }
         }
@@ -482,14 +479,10 @@ public class GraphProcessor
             _context.Entry(entity).State = EntityState.Deleted;
     }
 
-    private void attachAssociatedEntities(object entity, IEntityGraphConfig config)
+    private void attachAssociatedEntities(object entity, IEntityGraphConfig config, GraphOperationContext operation)
     {
-        attachAssociatedEntities(entity, config, new HashSet<object>(ReferenceEqualityComparer.Instance));
-    }
-
-    private void attachAssociatedEntities(object entity, IEntityGraphConfig config, HashSet<object> visited)
-    {
-        if (entity == null || !visited.Add(entity)) return;
+        operation.CancellationToken.ThrowIfCancellationRequested();
+        if (entity == null || !operation.AttachedEntities.Add(entity)) return;
 
         var type = entity.GetType();
 
@@ -505,7 +498,7 @@ public class GraphProcessor
             switch (navType)
             {
                 case EntityNavigationType.Associated:
-                    var associated = attachIfNotTracked(val);
+                    var associated = attachIfNotTracked(val, operation);
                     if (!ReferenceEquals(associated, val))
                     {
                         if (!prop.CanWrite)
@@ -521,7 +514,7 @@ public class GraphProcessor
                     var changed = false;
                     for (var index = 0; index < associatedItems.Count; index++)
                     {
-                        var associatedItem = attachIfNotTracked(associatedItems[index]);
+                        var associatedItem = attachIfNotTracked(associatedItems[index], operation);
                         if (ReferenceEquals(associatedItem, associatedItems[index])) continue;
 
                         changed = true;
@@ -545,19 +538,22 @@ public class GraphProcessor
                     break;
 
                 case EntityNavigationType.Owned:
-                    attachAssociatedEntities(val, config.GetNestedConfig(prop)!, visited);
+                    attachAssociatedEntities(val, config.GetNestedConfig(prop)!, operation);
                     break;
 
                 case EntityNavigationType.OwnedList:
                     foreach (var item in (IEnumerable)val)
-                        attachAssociatedEntities(item, config.GetNestedConfig(prop)!, visited);
+                        attachAssociatedEntities(item, config.GetNestedConfig(prop)!, operation);
                     break;
             }
         }
     }
 
-    private object attachIfNotTracked(object entity)
+    private object attachIfNotTracked(object entity, GraphOperationContext operation)
     {
+        if (operation.NormalizedEntities.TryGetValue(entity, out var normalizedEntity))
+            entity = normalizedEntity;
+
         if (_context.Entry(entity).State != EntityState.Detached)
             return entity;
 
@@ -588,9 +584,9 @@ public class GraphProcessor
         object? sourceVal,
         object? targetVal,
         IEntityGraphConfig config,
-        CancellationToken cancellationToken,
-        HashSet<object> activeSources)
+        GraphOperationContext operation)
     {
+        operation.CancellationToken.ThrowIfCancellationRequested();
         if (sourceVal == null) return;
 
         var sourceList = ((IEnumerable)sourceVal).Cast<object>().ToList();
@@ -607,7 +603,7 @@ public class GraphProcessor
         {
             foreach (var sourceItem in sourceList)
             {
-                attachAssociatedEntities(sourceItem, config);
+                attachAssociatedEntities(sourceItem, config, operation);
                 newList.Add(sourceItem);
             }
         }
@@ -637,13 +633,13 @@ public class GraphProcessor
                     if (targetEntry.State == EntityState.Deleted)
                         targetEntry.State = EntityState.Unchanged;
 
-                    await processEntity(sourceItem, targetItem, config, cancellationToken, activeSources);
+                    await processEntity(sourceItem, targetItem, config, operation);
                     newList.Add(targetItem);
                     targetMap.Remove(identity);
                 }
                 else
                 {
-                    attachAssociatedEntities(sourceItem, config);
+                    attachAssociatedEntities(sourceItem, config, operation);
                     if (_context.Entry(sourceItem).State == EntityState.Detached)
                         _context.Add(sourceItem);
                     newList.Add(sourceItem);
@@ -651,7 +647,7 @@ public class GraphProcessor
             }
 
             foreach (var item in targetMap.Values)
-                removeOwnedEntity(item, config);
+                removeOwnedEntity(item, config, operation);
         }
 
         if (prop.CanWrite)
@@ -791,25 +787,26 @@ public class GraphProcessor
     internal void normalize<TEntity>(TEntity root)
         where TEntity : class
     {
-        normalize(root, GraphConfig.Get(typeof(TEntity)));
+        var operation = new GraphOperationContext(_context, GraphConfig.Get(typeof(TEntity)), CancellationToken.None);
+        normalize(root, operation);
     }
 
-    private void normalize<TEntity>(TEntity root, IEntityGraphConfig? config)
+    private void normalize<TEntity>(TEntity root, GraphOperationContext operation)
         where TEntity : class
     {
-        var autoDetect = _context.ChangeTracker.AutoDetectChangesEnabled;
+        operation.CancellationToken.ThrowIfCancellationRequested();
+        var autoDetect = operation.DbContext.ChangeTracker.AutoDetectChangesEnabled;
         try
         {
-            _context.ChangeTracker.AutoDetectChangesEnabled = false;
+            operation.DbContext.ChangeTracker.AutoDetectChangesEnabled = false;
+            operation.BeginNormalizationPass();
 
-            var visited = new Dictionary<EntityIdentity, object>();
-            var visitedReferences = new HashSet<object>(ReferenceEqualityComparer.Instance);
             var parents = new Stack<(object parent, PropertyInfo prop, object? container)>();
-            normalizeInternal(root, config, false, true, visited, visitedReferences, parents);
+            normalizeInternal(root, operation.Configuration, false, true, operation, parents);
         }
         finally
         {
-            _context.ChangeTracker.AutoDetectChangesEnabled = autoDetect;
+            operation.DbContext.ChangeTracker.AutoDetectChangesEnabled = autoDetect;
         }
     }
 
@@ -818,12 +815,12 @@ public class GraphProcessor
         IEntityGraphConfig? config,
         bool resolveIdentity,
         bool traverseChildren,
-        Dictionary<EntityIdentity, object> visited,
-        HashSet<object> visitedReferences,
+        GraphOperationContext operation,
         Stack<(object parent, PropertyInfo prop, object? container)> parents)
     {
         if (entity == null) return;
 
+        var sourceEntity = entity;
         var type = entity.GetType();
         var entityType = findEntityType(type);
         var key = entityType?.FindPrimaryKey();
@@ -832,9 +829,10 @@ public class GraphProcessor
             var identity = _propertyAccessor.GetEntityIdentity(entity, key, out var hasDefaultKey);
             if (identity != null && !hasDefaultKey)
             {
-                if (visited.TryGetValue(identity, out var existing))
+                if (operation.NormalizedByIdentity.TryGetValue(identity, out var existing))
                 {
                     replaceInParents(entity, existing, parents);
+                    operation.NormalizedEntities[sourceEntity] = existing;
                     return;
                 }
 
@@ -856,11 +854,12 @@ public class GraphProcessor
                     entity = tracked;
                 }
 
-                visited[identity] = entity;
+                operation.NormalizedByIdentity[identity] = entity;
             }
         }
 
-        if (!visitedReferences.Add(entity) || !traverseChildren || config == null) return;
+        operation.NormalizedEntities[sourceEntity] = entity;
+        if (!operation.NormalizationVisitedEntities.Add(entity) || !traverseChildren || config == null) return;
 
         foreach (var prop in getCachedProperties(entity.GetType()))
         {
@@ -880,14 +879,14 @@ public class GraphProcessor
                 {
                     if (item == null) continue;
                     parents.Push((entity, prop, container));
-                    normalizeInternal(item, nestedConfig, !mergeNestedValues, mergeNestedValues, visited, visitedReferences, parents);
+                    normalizeInternal(item, nestedConfig, !mergeNestedValues, mergeNestedValues, operation, parents);
                     parents.Pop();
                 }
             }
             else
             {
                 parents.Push((entity, prop, null));
-                normalizeInternal(value, nestedConfig, !mergeNestedValues, mergeNestedValues, visited, visitedReferences, parents);
+                normalizeInternal(value, nestedConfig, !mergeNestedValues, mergeNestedValues, operation, parents);
                 parents.Pop();
             }
         }

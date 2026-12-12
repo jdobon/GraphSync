@@ -47,7 +47,7 @@
 
 ## Reglas de sincronización de grafos
 
-- `GraphProcessor.SyncGraph` localiza por clave, carga el Include tree, normaliza, repara claves foráneas, procesa asociaciones y reconcilia las listas propias.
+- `GraphProcessor.SyncGraph` localiza por clave, carga el Include tree, normaliza, repara claves foráneas, procesa asociaciones y reconcilia las listas propias. Crear un `GraphOperationContext` interno por llamada Sync/Delete para compartir configuración, cancelación y estado temporal; no conservarlo entre operaciones.
 - Forzar `AsTracking()` en todas las consultas de carga/búsqueda de `GraphProcessor` (sincronización, eliminación y recuperación de referencias), independientemente de `ChangeTracker.QueryTrackingBehavior`; el procesador requiere destinos rastreados para reconciliar el grafo.
 - Para una referencia `Owned` informada, sincronizar su contenido: actualizar el destino si coincide la identidad o agregarlo si no hay destino; si la identidad difiere de una referencia existente, lanzar `InvalidOperationException`.
 - Para una referencia `Owned` nula durante la actualización de una raíz existente, conservar/restablecer la relación si la FK permite recuperar una entidad existente, sin sincronizar contenido desde la navegación ausente. Si la FK está vacía o no resuelve a una entidad existente, eliminar la relación y marcar el dependiente propio anterior para eliminación.
@@ -59,7 +59,7 @@
 - No eliminar ni desconectar entidades asociadas que no estén incluidas en la operación solicitada.
 - Reconciliar listas propias por identidad; validar elementos nulos y claves duplicadas antes de modificar el contexto.
 - Tener en cuenta claves sintéticas, claves sombra, claves compuestas, entidades ya rastreadas y valores de clave predeterminados.
-- Usar `IncludeHelper.BuildIncludeTree` y `GraphConfig` en lugar de construir Includes ad hoc dentro de `GraphProcessor`.
+- Usar `IncludeHelper.BuildIncludeTree` y `GraphConfig` en lugar de construir Includes ad hoc dentro de `GraphProcessor`; con configuración explícita, `ForeignKeyFixer` solo debe reparar navegaciones configuradas y anidadas.
 - Después de cambios en grafos, ejecutar `dotnet test GraphSync.Tests/GraphSync.Tests.csproj` y validar altas, actualizaciones, borrados de elementos y navegación hacia entidades existentes y nuevas.
 - Añadir los casos de sincronización a `GraphSync.Tests/GraphProcessorTests.cs`, usando el contexto aislado `GraphProcessorTestDbContext` con proveedor InMemory; no usar `AppDbContext`, que configura SQL Server LocalDB.
 - Aislar cada base InMemory con un nombre único; persistir fixtures con `SaveChanges()` y comprobar tanto estados del `ChangeTracker` como datos reconsultados cuando corresponda.

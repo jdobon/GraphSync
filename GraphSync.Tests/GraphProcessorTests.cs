@@ -1,6 +1,7 @@
 using GraphSync;
 using GraphSync.Configuration;
 using GraphSync.Data.Models;
+using GraphSync.Internal;
 using Microsoft.EntityFrameworkCore;
 
 namespace GraphSync.Tests;
@@ -122,6 +123,31 @@ public sealed class GraphProcessorTests
         Assert.AreEqual(8, result.Stock.StockId);
         Assert.AreEqual(EntityState.Unchanged, context.Entry(result.Stock).State);
         Assert.AreEqual(10, result.Stock.Cantidad);
+    }
+
+    [TestMethod]
+    public void ForeignKeyFixer_RepairsOnlyNavigationsInConfiguredGraph()
+    {
+        using var context = CreateContext();
+        var section = new Seccion { SeccionId = 42, Descripcion = "Section", Abreviatura = "SEC" };
+        var article = new Articulo { Seccion = section };
+        var ownedOnlyConfiguration = new EntityGraphConfig<Articulo>()
+            .Owned(entity => entity.Stock)
+            .CreateSnapshot();
+        var unconfiguredOperation = new GraphOperationContext(context, ownedOnlyConfiguration, CancellationToken.None);
+
+        new ForeignKeyFixer(unconfiguredOperation).RepairForeignKeys(article);
+
+        Assert.AreEqual(0, article.SeccionId);
+
+        var associatedConfiguration = new EntityGraphConfig<Articulo>()
+            .Associated(entity => entity.Seccion)
+            .CreateSnapshot();
+        var configuredOperation = new GraphOperationContext(context, associatedConfiguration, CancellationToken.None);
+
+        new ForeignKeyFixer(configuredOperation).RepairForeignKeys(article);
+
+        Assert.AreEqual(42, article.SeccionId);
     }
 
     [TestMethod]
